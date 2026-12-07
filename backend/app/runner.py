@@ -1,0 +1,808 @@
+"""Multi-language execution engine supporting local sandboxing and hidden Colab proxy."""
+
+import asyncio
+import base64
+import codecs
+from contextlib import suppress
+from dataclasses import dataclass, field
+import fcntl
+import os
+from pathlib import Path
+import pty
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from typing import Any, Optional
+
+import httpx
+
+from .config import Settings, settings
+from .languages import LANGUAGES, LanguageSpec, get_augmented_path, is_locally_available
+from .packages import (
+    GO_LIBS_DIR,
+    MPL_CONFIG_DIR,
+    NODE_LIBS_DIR,
+    PYTHON_LIBS_DIR,
+    RUBY_LIBS_DIR,
+    RUNTIMES_DIR,
+    USER_LIBS_DIR,
+    detect_missing_library,
+    ensure_cpp_bits_header,
+)
+
+RUNTIME_HOOKS_DIR = Path(__file__).resolve().parent / "runtime_hooks"
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_OUTPUT_IMAGES = 8
+
+
+@dataclass
+class ExecutionResult:
+    """Normalized execution output returned to API callers."""
+
+    status: str  # "success" | "compile_error" | "runtime_error" | "timeout" | "unavailable"
+    stdout: str
+    stderr: str
+    compile_output: str
+    exit_code: Optional[int]
+    duration_ms: int
+    missing_library: Optional[str] = None
+    missing_package: Optional[str] = None
+    images: list[str] = field(default_factory=list)
+    html_preview: Optional[str] = None
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Truncate runaway stdout/stderr safely."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n... [output truncated]"
+
+
+def _detect_java_classname(code: str) -> str:
+    """Extract the entry class containing main(), public class, or first class name for Java source."""
+    public_match = re.search(r"\bpublic\s+class\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+    if public_match:
+        return public_match.group(1)
+    class_matches = list(re.finditer(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", code))
+    main_match = re.search(r"\bpublic\s+static\s+void\s+main\s*\(", code)
+    if main_match and len(class_matches) > 1:
+        main_pos = main_match.start()
+        preceding = [m for m in class_matches if m.start() < main_pos]
+        if preceding:
+            return preceding[-1].group(1)
+    if class_matches:
+        return class_matches[0].group(1)
+    return "Main"
+
+
+def _resolve_commands(
+    spec: LanguageSpec,
+    workdir: Path,
+    code: str,
+    exec_path: Optional[str] = None,
+) -> tuple[Path, Optional[list[str]], list[str]]:
+    """Resolve source file path, compile command, and run command inside workdir."""
+    if spec.id == "java":
+        classname = _detect_java_classname(code)
+        src_path = workdir / f"{classname}.java"
+        out_path = workdir / classname
+    elif spec.id == "typescript":
+        src_path = workdir / spec.filename
+        out_path = workdir / "main.js"
+        tsx_bin = shutil.which("tsx", path=exec_path)
+        if tsx_bin:
+            return src_path, None, [tsx_bin, str(src_path)]
+        tsc_bin = shutil.which("tsc", path=exec_path)
+        if tsc_bin:
+            return (
+                src_path,
+                [tsc_bin, "--target", "ES2022", "--module", "commonjs", "--outDir", str(workdir), str(src_path)],
+                ["node", str(out_path)],
+            )
+        return src_path, None, ["node", str(src_path)]
+    else:
+        src_path = workdir / spec.filename
+        out_path = workdir / "program.out"
+        classname = "Main"
+
+    replacements = {
+        "{file}": str(src_path),
+        "{out}": str(out_path),
+        "{workdir}": str(workdir),
+        "{classname}": classname if spec.id == "java" else "Main",
+    }
+
+    def _expand(parts: list[str]) -> list[str]:
+        return [replacements.get(part, part) for part in parts]
+
+    compile_cmd = _expand(spec.compile_cmd) if spec.compile_cmd else None
+    if spec.id == "cpp" and compile_cmd:
+        cpp_inc = ensure_cpp_bits_header()
+        compile_cmd = [compile_cmd[0], f"-I{cpp_inc}", *compile_cmd[1:]]
+    if spec.id == "c" and compile_cmd:
+        compile_cmd = [*compile_cmd, "-lm", "-pthread"]
+
+    run_cmd = _expand(spec.run_cmd)
+    if spec.id == "python":
+        run_cmd = [sys.executable, str(src_path)]
+
+    search_path = exec_path or get_augmented_path()
+    if compile_cmd and not Path(compile_cmd[0]).is_absolute():
+        resolved = shutil.which(compile_cmd[0], path=search_path)
+        if resolved:
+            compile_cmd = [resolved, *compile_cmd[1:]]
+    if run_cmd and not Path(run_cmd[0]).is_absolute():
+        resolved = shutil.which(run_cmd[0], path=search_path)
+        if resolved:
+            run_cmd = [resolved, *run_cmd[1:]]
+    return src_path, compile_cmd, run_cmd
+
+
+def _build_exec_env(
+    language: str,
+    images_dir: Optional[Path] = None,
+    theme: str = "dark",
+) -> dict[str, str]:
+    """Attach runtime hooks and isolated library paths to subprocess env."""
+    env = os.environ.copy()
+    env["PATH"] = get_augmented_path()
+    py_paths: list[str] = []
+    if language == "python":
+        if RUNTIME_HOOKS_DIR.exists():
+            py_paths.append(str(RUNTIME_HOOKS_DIR))
+        env["PYTHONUNBUFFERED"] = "1"
+        env["MPLBACKEND"] = "Agg"
+        env["RAY_THEME"] = "light" if theme == "light" else "dark"
+        MPL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        env["MPLCONFIGDIR"] = str(MPL_CONFIG_DIR)
+        nltk_dir = USER_LIBS_DIR / "nltk_data"
+        if nltk_dir.exists() and "NLTK_DATA" not in env:
+            env["NLTK_DATA"] = str(nltk_dir)
+        try:
+            import certifi
+
+            ca_path = certifi.where()
+            if ca_path:
+                env["SSL_CERT_FILE"] = ca_path
+                env["REQUESTS_CA_BUNDLE"] = ca_path
+        except Exception:
+            pass
+        if images_dir is not None:
+            env["RAY_IMAGE_DIR"] = str(images_dir)
+
+    if PYTHON_LIBS_DIR.exists():
+        py_paths.append(str(PYTHON_LIBS_DIR))
+    if py_paths:
+        existing_py = env.get("PYTHONPATH", "")
+        if existing_py:
+            py_paths.append(existing_py)
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+    node_modules = NODE_LIBS_DIR / "node_modules"
+    if node_modules.exists():
+        existing_node = env.get("NODE_PATH", "")
+        env["NODE_PATH"] = (
+            f"{node_modules}{os.pathsep}{existing_node}" if existing_node else str(node_modules)
+        )
+    if language == "ruby" and RUBY_LIBS_DIR.exists():
+        env["GEM_HOME"] = str(RUBY_LIBS_DIR)
+        existing_gem = env.get("GEM_PATH", "")
+        env["GEM_PATH"] = (
+            f"{RUBY_LIBS_DIR}{os.pathsep}{existing_gem}" if existing_gem else str(RUBY_LIBS_DIR)
+        )
+    if language == "go":
+        GO_LIBS_DIR.mkdir(parents=True, exist_ok=True)
+        env["GOPATH"] = str(GO_LIBS_DIR)
+        if (RUNTIMES_DIR / "go").exists():
+            env["GOROOT"] = str(RUNTIMES_DIR / "go")
+    if language == "java" and (RUNTIMES_DIR / "jdk" / "Contents" / "Home").exists():
+        env["JAVA_HOME"] = str(RUNTIMES_DIR / "jdk" / "Contents" / "Home")
+    if language == "rust":
+        if (RUNTIMES_DIR / "rustup").exists():
+            env["RUSTUP_HOME"] = str(RUNTIMES_DIR / "rustup")
+        if (RUNTIMES_DIR / "cargo").exists():
+            env["CARGO_HOME"] = str(RUNTIMES_DIR / "cargo")
+    return env
+
+
+def _collect_output_images(images_dir: Path) -> list[str]:
+    """Encode captured plot/image PNG files into data URLs."""
+    if not images_dir.exists():
+        return []
+    urls: list[str] = []
+    for path in sorted(images_dir.glob("*.png"))[:MAX_OUTPUT_IMAGES]:
+        try:
+            raw = path.read_bytes()
+            if 0 < len(raw) <= MAX_IMAGE_BYTES:
+                b64 = base64.b64encode(raw).decode("ascii")
+                urls.append(f"data:image/png;base64,{b64}")
+        except OSError:
+            continue
+    return urls
+
+
+def execute_local(
+    language: str,
+    code: str,
+    stdin: str = "",
+    cfg: Settings = settings,
+    theme: str = "dark",
+) -> ExecutionResult:
+    """Compile (if needed) and execute code in an isolated temporary directory."""
+    spec = LANGUAGES.get(language)
+    if spec is None:
+        return ExecutionResult(
+            status="unavailable",
+            stdout="",
+            stderr=f"Unsupported language: {language}",
+            compile_output="",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not is_locally_available(spec):
+        missing = [b for b in spec.required_bins if shutil.which(b, path=get_augmented_path()) is None]
+        return ExecutionResult(
+            status="unavailable",
+            stdout="",
+            stderr=f"Runtime not available on this host for {spec.name} (missing: {', '.join(missing)}).",
+            compile_output="",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not code.strip():
+        return ExecutionResult(
+            status="runtime_error",
+            stdout="",
+            stderr="No code detected in the editor. Write some code before running.",
+            compile_output="",
+            exit_code=1,
+            duration_ms=0,
+        )
+
+    if language == "html":
+        return ExecutionResult(
+            status="success",
+            stdout="HTML5 document rendered cleanly in live preview.",
+            stderr="",
+            compile_output="",
+            exit_code=0,
+            duration_ms=1,
+            html_preview=code,
+        )
+
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="ray_exec_") as tmp_dir:
+        workdir = Path(tmp_dir)
+        images_dir = workdir / ".ray_images"
+        exec_env = _build_exec_env(
+            language,
+            images_dir if language == "python" else None,
+            theme=theme,
+        )
+
+        if language in {"javascript", "typescript"}:
+            node_modules = NODE_LIBS_DIR / "node_modules"
+            if node_modules.exists():
+                try:
+                    (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
+                except OSError:
+                    pass
+
+        src_path, compile_cmd, run_cmd = _resolve_commands(
+            spec, workdir, code, exec_env.get("PATH")
+        )
+        src_path.write_text(code, encoding="utf-8")
+
+        if compile_cmd:
+            try:
+                comp = subprocess.run(
+                    compile_cmd,
+                    cwd=workdir,
+                    env=exec_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.execution_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                return ExecutionResult(
+                    status="timeout",
+                    stdout="",
+                    stderr=f"Compilation timed out after {cfg.execution_timeout_seconds}s.",
+                    compile_output="",
+                    exit_code=None,
+                    duration_ms=elapsed,
+                )
+
+            if comp.returncode != 0:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                compile_msg = _truncate((comp.stderr or comp.stdout).strip(), cfg.max_output_chars)
+                missing_lib, missing_pkg = detect_missing_library(language, "", compile_msg)
+                return ExecutionResult(
+                    status="compile_error",
+                    stdout="",
+                    stderr="",
+                    compile_output=compile_msg,
+                    exit_code=comp.returncode,
+                    duration_ms=elapsed,
+                    missing_library=missing_lib,
+                    missing_package=missing_pkg,
+                )
+
+        try:
+            proc = subprocess.run(
+                run_cmd,
+                cwd=workdir,
+                env=exec_env,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=cfg.execution_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            partial_out = exc.stdout if isinstance(exc.stdout, str) else ""
+            return ExecutionResult(
+                status="timeout",
+                stdout=_truncate(partial_out, cfg.max_output_chars),
+                stderr=f"Execution timed out after {cfg.execution_timeout_seconds}s.",
+                compile_output="",
+                exit_code=None,
+                duration_ms=elapsed,
+            )
+
+        elapsed = int((time.perf_counter() - started) * 1000)
+        stdout = _truncate(proc.stdout, cfg.max_output_chars)
+        stderr = _truncate(proc.stderr, cfg.max_output_chars)
+        images = _collect_output_images(images_dir) if language == "python" else []
+        status = "success" if proc.returncode == 0 else "runtime_error"
+        missing_lib, missing_pkg = (
+            detect_missing_library(language, stderr, "") if proc.returncode != 0 else (None, None)
+        )
+        return ExecutionResult(
+            status=status,
+            stdout=stdout,
+            stderr=stderr,
+            compile_output="",
+            exit_code=proc.returncode,
+            duration_ms=elapsed,
+            missing_library=missing_lib,
+            missing_package=missing_pkg,
+            images=images,
+        )
+
+
+async def execute_via_colab(
+    language: str,
+    code: str,
+    stdin: str = "",
+    cfg: Settings = settings,
+) -> Optional[ExecutionResult]:
+    """Forward execution transparently to the private Colab bridge if configured.
+
+    Returns None when the bridge is unreachable or misconfigured so hybrid mode
+    can fall back gracefully without revealing internal infrastructure details.
+    """
+    if not cfg.colab_bridge_url:
+        return None
+
+    headers = {"Content-Type": "application/json"}
+    if cfg.colab_bridge_secret:
+        headers["Authorization"] = f"Bearer {cfg.colab_bridge_secret}"
+
+    timeout = httpx.Timeout(cfg.execution_timeout_seconds + 10.0, connect=5.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                f"{cfg.colab_bridge_url}/run",
+                json={"language": language, "code": code, "stdin": stdin},
+                headers=headers,
+            )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        stdout = _truncate(str(data.get("stdout", "")), cfg.max_output_chars)
+        stderr = _truncate(str(data.get("stderr", "")), cfg.max_output_chars)
+        compile_out = _truncate(str(data.get("compile_output", "")), cfg.max_output_chars)
+        missing_lib, missing_pkg = detect_missing_library(language, stderr, compile_out)
+        raw_images = data.get("images")
+        images = (
+            [str(item) for item in raw_images if isinstance(item, str)][:MAX_OUTPUT_IMAGES]
+            if isinstance(raw_images, list)
+            else []
+        )
+        return ExecutionResult(
+            status=str(data.get("status", "runtime_error")),
+            stdout=stdout,
+            stderr=stderr,
+            compile_output=compile_out,
+            exit_code=data.get("exit_code"),
+            duration_ms=int(data.get("duration_ms", 0)),
+            missing_library=data.get("missing_library") or missing_lib,
+            missing_package=data.get("missing_package") or missing_pkg,
+            images=images,
+        )
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+async def execute_code(
+    language: str,
+    code: str,
+    stdin: str = "",
+    cfg: Settings = settings,
+    theme: str = "dark",
+) -> ExecutionResult:
+    """Route execution according to server configuration without exposing backend details."""
+    if language not in LANGUAGES:
+        return ExecutionResult(
+            status="unavailable",
+            stdout="",
+            stderr=f"Unsupported language: {language}",
+            compile_output="",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if cfg.execution_mode in {"colab", "hybrid"} and cfg.colab_bridge_url:
+        remote_result = await execute_via_colab(language, code, stdin, cfg)
+        if remote_result is not None:
+            return remote_result
+        if cfg.execution_mode == "colab":
+            return ExecutionResult(
+                status="unavailable",
+                stdout="",
+                stderr="Execution engine is temporarily unavailable. Please try again shortly.",
+                compile_output="",
+                exit_code=None,
+                duration_ms=0,
+            )
+
+    if cfg.execution_mode == "colab" and not cfg.colab_bridge_url:
+        return ExecutionResult(
+            status="unavailable",
+            stdout="",
+            stderr="Execution engine is not configured on the server.",
+            compile_output="",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    return await asyncio.to_thread(execute_local, language, code, stdin, cfg, theme)
+
+
+def _configure_pty_slave(slave_fd: int) -> None:
+    """Disable echo and CR-LF translation so prompts flush unbuffered cleanly."""
+    try:
+        attrs = termios.tcgetattr(slave_fd)
+        attrs[1] = attrs[1] & ~termios.ONLCR  # oflag: keep \n as \n
+        attrs[3] = attrs[3] & ~termios.ECHO   # lflag: client renders typed input itself
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    with suppress(Exception):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(Exception):
+        proc.kill()
+
+
+async def execute_interactive_ws(
+    websocket: Any,
+    language: str,
+    code: str,
+    initial_stdin: str = "",
+    cfg: Settings = settings,
+    theme: str = "dark",
+) -> None:
+    """Stream stdout/stderr in real time over WebSocket with interactive PTY stdin support."""
+    spec = LANGUAGES.get(language)
+    if spec is None:
+        await websocket.send_json({
+            "type": "done",
+            "result": {
+                "status": "unavailable",
+                "stdout": "",
+                "stderr": f"Unsupported language: {language}",
+                "compile_output": "",
+                "exit_code": None,
+                "duration_ms": 0,
+                "missing_library": None,
+                "missing_package": None,
+                "images": [],
+            },
+        })
+        return
+
+    if not is_locally_available(spec):
+        missing = [b for b in spec.required_bins if shutil.which(b, path=get_augmented_path()) is None]
+        await websocket.send_json({
+            "type": "done",
+            "result": {
+                "status": "unavailable",
+                "stdout": "",
+                "stderr": f"Runtime not available on this host for {spec.name} (missing: {', '.join(missing)}).",
+                "compile_output": "",
+                "exit_code": None,
+                "duration_ms": 0,
+                "missing_library": None,
+                "missing_package": None,
+                "images": [],
+            },
+        })
+        return
+
+    if not code.strip():
+        await websocket.send_json({
+            "type": "done",
+            "result": {
+                "status": "runtime_error",
+                "stdout": "",
+                "stderr": "No code detected in the editor. Write some code before running.",
+                "compile_output": "",
+                "exit_code": 1,
+                "duration_ms": 0,
+                "missing_library": None,
+                "missing_package": None,
+                "images": [],
+            },
+        })
+        return
+
+    if language == "html":
+        await websocket.send_json({
+            "type": "done",
+            "result": {
+                "status": "success",
+                "stdout": "HTML5 document rendered cleanly in live preview.",
+                "stderr": "",
+                "compile_output": "",
+                "exit_code": 0,
+                "duration_ms": 1,
+                "missing_library": None,
+                "missing_package": None,
+                "images": [],
+                "html_preview": code,
+            },
+        })
+        return
+
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="ray_exec_ws_") as tmp_dir:
+        workdir = Path(tmp_dir)
+        images_dir = workdir / ".ray_images"
+        exec_env = _build_exec_env(
+            language,
+            images_dir if language == "python" else None,
+            theme=theme,
+        )
+        if language in {"javascript", "typescript"}:
+            node_modules = NODE_LIBS_DIR / "node_modules"
+            if node_modules.exists():
+                with suppress(OSError):
+                    (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
+
+        src_path, compile_cmd, run_cmd = _resolve_commands(
+            spec, workdir, code, exec_env.get("PATH")
+        )
+        src_path.write_text(code, encoding="utf-8")
+
+        if compile_cmd:
+            await websocket.send_json({"type": "status", "phase": "compiling"})
+            try:
+                comp = await asyncio.to_thread(
+                    subprocess.run,
+                    compile_cmd,
+                    cwd=workdir,
+                    env=exec_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=cfg.execution_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                await websocket.send_json({
+                    "type": "done",
+                    "result": {
+                        "status": "timeout",
+                        "stdout": "",
+                        "stderr": f"Compilation timed out after {cfg.execution_timeout_seconds}s.",
+                        "compile_output": "",
+                        "exit_code": None,
+                        "duration_ms": elapsed,
+                        "missing_library": None,
+                        "missing_package": None,
+                        "images": [],
+                    },
+                })
+                return
+
+            if comp.returncode != 0:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                compile_msg = _truncate((comp.stderr or comp.stdout).strip(), cfg.max_output_chars)
+                missing_lib, missing_pkg = detect_missing_library(language, "", compile_msg)
+                await websocket.send_json({
+                    "type": "done",
+                    "result": {
+                        "status": "compile_error",
+                        "stdout": "",
+                        "stderr": "",
+                        "compile_output": compile_msg,
+                        "exit_code": comp.returncode,
+                        "duration_ms": elapsed,
+                        "missing_library": missing_lib,
+                        "missing_package": missing_pkg,
+                        "images": [],
+                    },
+                })
+                return
+
+        await websocket.send_json({"type": "status", "phase": "running"})
+        master_fd, slave_fd = pty.openpty()
+        _configure_pty_slave(slave_fd)
+
+        try:
+            proc = subprocess.Popen(
+                run_cmd,
+                cwd=workdir,
+                env=exec_env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception as exc:
+            os.close(master_fd)
+            os.close(slave_fd)
+            await websocket.send_json({
+                "type": "done",
+                "result": {
+                    "status": "runtime_error",
+                    "stdout": "",
+                    "stderr": str(exc),
+                    "compile_output": "",
+                    "exit_code": 1,
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                    "missing_library": None,
+                    "missing_package": None,
+                    "images": [],
+                },
+            })
+            return
+
+        os.close(slave_fd)
+        flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
+        fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+        if initial_stdin:
+            with suppress(OSError):
+                os.write(master_fd, initial_stdin.encode("utf-8"))
+
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        stdout_buf: list[str] = []
+        total_out_chars = 0
+        max_session_seconds = max(cfg.execution_timeout_seconds, 120)
+        last_activity = time.perf_counter()
+        user_stopped = False
+        timed_out = False
+
+        async def _recv_client_commands() -> None:
+            nonlocal last_activity, user_stopped, total_out_chars
+            try:
+                while proc.poll() is None:
+                    msg = await websocket.receive_json()
+                    mtype = msg.get("type")
+                    if mtype == "stdin":
+                        data = str(msg.get("data", ""))
+                        last_activity = time.perf_counter()
+                        if data and total_out_chars < cfg.max_output_chars:
+                            stdout_buf.append(data)
+                            total_out_chars += len(data)
+                        with suppress(OSError):
+                            os.write(master_fd, data.encode("utf-8"))
+                    elif mtype == "eof":
+                        last_activity = time.perf_counter()
+                        with suppress(OSError):
+                            os.write(master_fd, b"\x04")
+                    elif mtype == "stop":
+                        user_stopped = True
+                        _kill_process_group(proc)
+                        return
+            except Exception:
+                _kill_process_group(proc)
+
+        recv_task = asyncio.create_task(_recv_client_commands())
+
+        def _drain_pty() -> list[dict[str, str]]:
+            nonlocal total_out_chars, last_activity
+            events: list[dict[str, str]] = []
+            while True:
+                try:
+                    raw = os.read(master_fd, 4096)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                if not raw:
+                    break
+                text = stdout_decoder.decode(raw)
+                if text:
+                    last_activity = time.perf_counter()
+                    if total_out_chars < cfg.max_output_chars:
+                        chunk = text[: cfg.max_output_chars - total_out_chars]
+                        total_out_chars += len(chunk)
+                        stdout_buf.append(chunk)
+                        events.append({"type": "chunk", "stream": "stdout", "text": chunk})
+            return events
+
+        try:
+            while True:
+                for ev in _drain_pty():
+                    await websocket.send_json(ev)
+
+                if proc.poll() is not None:
+                    await asyncio.sleep(0.03)
+                    for ev in _drain_pty():
+                        await websocket.send_json(ev)
+                    break
+
+                if total_out_chars >= cfg.max_output_chars:
+                    _kill_process_group(proc)
+                    stdout_buf.append("\n... [output truncated]")
+                    break
+
+                if time.perf_counter() - last_activity > max_session_seconds:
+                    timed_out = True
+                    _kill_process_group(proc)
+                    break
+
+                await asyncio.sleep(0.025)
+        finally:
+            recv_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await recv_task
+            with suppress(OSError):
+                os.close(master_fd)
+
+        rc = proc.wait()
+        elapsed = int((time.perf_counter() - started) * 1000)
+        final_stdout = _truncate("".join(stdout_buf), cfg.max_output_chars)
+        final_stderr = ""
+        if timed_out:
+            status = "timeout"
+            final_stderr = f"Execution timed out after {max_session_seconds}s of inactivity."
+        elif user_stopped:
+            status = "runtime_error"
+            final_stderr = "Execution stopped by user."
+        else:
+            status = "success" if rc == 0 else "runtime_error"
+
+        images = _collect_output_images(images_dir) if language == "python" else []
+        missing_lib, missing_pkg = (
+            detect_missing_library(language, final_stdout, "") if rc != 0 and not user_stopped and not timed_out else (None, None)
+        )
+        with suppress(Exception):
+            await websocket.send_json({
+                "type": "done",
+                "result": {
+                    "status": status,
+                    "stdout": final_stdout,
+                    "stderr": final_stderr,
+                    "compile_output": "",
+                    "exit_code": None if (timed_out or user_stopped) else rc,
+                    "duration_ms": elapsed,
+                    "missing_library": missing_lib,
+                    "missing_package": missing_pkg,
+                    "images": images,
+                },
+            })

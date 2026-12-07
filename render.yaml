@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: raycompiler
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: EXECUTION_MODE
+        value: hybrid
+      - key: EXECUTION_TIMEOUT_SECONDS
+        value: "30"
+      # Note: On a paid Render plan with a Persistent Disk mounted at /data,
+      # set DATABASE_PATH=/data/ray_compiler.db to persist SQLite across redeploys.
+      - key: DATABASE_PATH
+        value: /tmp/ray_compiler.db

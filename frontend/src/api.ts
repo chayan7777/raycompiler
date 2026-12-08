@@ -28,11 +28,44 @@ const API_BASE = (
   .trim()
   .replace(/\/+$/, "");
 
+const SESSION_TOKEN_KEY = "ray-compiler-session-token";
+const ADMIN_TOKEN_KEY = "ray-compiler-admin-token";
+
+function readToken(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeToken(key: string, token: string | null | undefined): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(key, token);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage failures in restricted browsing modes.
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resolvedUrl = API_BASE && url.startsWith("/") ? `${API_BASE}${url}` : url;
+  const sessionToken = readToken(SESSION_TOKEN_KEY);
+  const adminToken = readToken(ADMIN_TOKEN_KEY);
+  const extraAuthHeaders: Record<string, string> = {};
+  if (sessionToken) extraAuthHeaders["X-Ray-Session"] = sessionToken;
+  if (adminToken) extraAuthHeaders["X-Ray-Admin"] = adminToken;
+
   const fetchInit: RequestInit = {
     credentials: API_BASE ? "include" : "same-origin",
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...extraAuthHeaders,
+      ...(init?.headers ?? {}),
+    },
     ...init,
   };
 
@@ -282,7 +315,13 @@ export async function deleteProject(id: string): Promise<void> {
 }
 
 export async function fetchProfileState(): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile");
+  const res = await requestJson<ProfileState>("/api/profile");
+  if (res.session_token) {
+    writeToken(SESSION_TOKEN_KEY, res.session_token);
+  } else if (!res.active_profile) {
+    writeToken(SESSION_TOKEN_KEY, null);
+  }
+  return res;
 }
 
 export async function createProfile(payload: {
@@ -295,20 +334,24 @@ export async function createProfile(payload: {
   avatar_color: string;
   avatar_image?: string;
 }): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile", {
+  const res = await requestJson<ProfileState>("/api/profile", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+  if (res.session_token) writeToken(SESSION_TOKEN_KEY, res.session_token);
+  return res;
 }
 
 export async function loginProfile(payload: {
   username: string;
   passkey: string;
 }): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile/login", {
+  const res = await requestJson<ProfileState>("/api/profile/login", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+  if (res.session_token) writeToken(SESSION_TOKEN_KEY, res.session_token);
+  return res;
 }
 
 export async function recoverProfilePasskey(payload: {
@@ -316,25 +359,31 @@ export async function recoverProfilePasskey(payload: {
   recovery_code: string;
   new_passkey: string;
 }): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile/recover", {
+  const res = await requestJson<ProfileState>("/api/profile/recover", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+  if (res.session_token) writeToken(SESSION_TOKEN_KEY, res.session_token);
+  return res;
 }
 
 export async function switchProfileSession(
   sessionToken: string
 ): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile/switch", {
+  const res = await requestJson<ProfileState>("/api/profile/switch", {
     method: "POST",
     body: JSON.stringify({ session_token: sessionToken }),
   });
+  if (res.session_token) writeToken(SESSION_TOKEN_KEY, res.session_token);
+  return res;
 }
 
 export async function logoutProfile(): Promise<ProfileState> {
-  return requestJson<ProfileState>("/api/profile/logout", {
+  const res = await requestJson<ProfileState>("/api/profile/logout", {
     method: "POST",
   });
+  writeToken(SESSION_TOKEN_KEY, null);
+  return res;
 }
 
 export async function updateProfile(
@@ -414,15 +463,20 @@ export async function fetchAdminStatus(): Promise<boolean> {
 }
 
 export async function loginAdminPortal(password: string): Promise<boolean> {
-  const data = await requestJson<{ authenticated: boolean }>("/api/admin/login", {
-    method: "POST",
-    body: JSON.stringify({ password }),
-  });
+  const data = await requestJson<{ authenticated: boolean; admin_token?: string }>(
+    "/api/admin/login",
+    {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }
+  );
+  if (data.admin_token) writeToken(ADMIN_TOKEN_KEY, data.admin_token);
   return data.authenticated;
 }
 
 export async function logoutAdminPortal(): Promise<void> {
   await requestJson("/api/admin/logout", { method: "POST" });
+  writeToken(ADMIN_TOKEN_KEY, null);
 }
 
 export async function changeAdminPasswordApi(payload: {
@@ -452,9 +506,11 @@ export async function fetchAdminChatMessages(
 }
 
 export async function impersonateUserAccount(userId: string): Promise<ProfileState> {
-  return requestJson<ProfileState>(`/api/admin/impersonate/${userId}`, {
+  const res = await requestJson<ProfileState>(`/api/admin/impersonate/${userId}`, {
     method: "POST",
   });
+  if (res.session_token) writeToken(SESSION_TOKEN_KEY, res.session_token);
+  return res;
 }
 
 export async function adminDeleteUserAccount(userId: string): Promise<void> {
@@ -462,9 +518,11 @@ export async function adminDeleteUserAccount(userId: string): Promise<void> {
 }
 
 export async function deleteProfile(id: string): Promise<ProfileState> {
-  return requestJson<ProfileState>(`/api/profile/${id}`, {
+  const res = await requestJson<ProfileState>(`/api/profile/${id}`, {
     method: "DELETE",
   });
+  writeToken(SESSION_TOKEN_KEY, null);
+  return res;
 }
 
 export async function fetchPackages(language: string): Promise<PackagesResponse> {

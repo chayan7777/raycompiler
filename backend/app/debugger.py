@@ -966,9 +966,19 @@ def _analyze_python(code: str, last_output: str, deep: bool = True) -> list[dict
     return bugs
 
 
+def _normalize_diag_quotes(text: str) -> str:
+    """Normalize Unicode curly quotes emitted by GCC/Clang to ASCII quotes."""
+    return (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+
+
 def _humanize_compiler_suggestion(language: str, message: str) -> tuple[str, bool, str]:
     """Return (suggestion, auto_fixable, category) for raw compiler diagnostic text."""
-    low = message.lower()
+    low = _normalize_diag_quotes(message).lower()
     if "expected ';'" in low or "missing ';'" in low:
         return ("Add the missing ';' statement terminator.", True, "syntax")
     if "expected '}'" in low or "at end of input" in low:
@@ -2245,7 +2255,7 @@ def _fix_brace_and_semicolon_language(
         lines = fixed.splitlines()
         for b in bug_list:
             ln = b.get("line")
-            msg = b.get("message", "").lower()
+            msg = _normalize_diag_quotes(b.get("message", "")).lower()
             if ln and 1 <= ln <= len(lines) and ("expected ';'" in msg or "missing ';'" in msg):
                 target_idx = ln - 1
                 if (

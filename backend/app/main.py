@@ -376,15 +376,29 @@ def _current_active_profile(request: Request) -> Optional[dict]:
     return None
 
 
-def _issue_session_cookie(response: Response, profile_id: str) -> str:
+def _cookie_security(request: Optional[Request] = None) -> dict:
+    """Use SameSite=None; Secure on HTTPS requests so GitHub Pages -> Render cookies work."""
+    is_https = False
+    if request is not None:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+        is_https = proto.startswith("https")
+    return {
+        "httponly": True,
+        "samesite": "none" if is_https else "lax",
+        "secure": is_https,
+        "path": "/",
+    }
+
+
+def _issue_session_cookie(
+    response: Response, profile_id: str, request: Optional[Request] = None
+) -> str:
     token = create_session(profile_id)
     response.set_cookie(
         key=SESSION_COOKIE,
         value=token,
-        httponly=True,
-        samesite="lax",
-        path="/",
         max_age=30 * 86400,
+        **_cookie_security(request),
     )
     return token
 
@@ -670,7 +684,9 @@ async def read_profile_state(request: Request) -> dict:
 
 
 @app.post("/api/profile", status_code=201)
-async def create_user_profile(payload: ProfileCreate, response: Response) -> dict:
+async def create_user_profile(
+    payload: ProfileCreate, request: Request, response: Response
+) -> dict:
     """Create a profile with a unique username and passkey."""
     lang = payload.preferred_language if payload.preferred_language in LANGUAGES else "python"
     clean_handle = payload.username.strip().lstrip("@")
@@ -691,7 +707,7 @@ async def create_user_profile(payload: ProfileCreate, response: Response) -> dic
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    token = _issue_session_cookie(response, profile["id"])
+    token = _issue_session_cookie(response, profile["id"], request)
     return {
         "active_profile": profile,
         "recovery_code": recovery_code,
@@ -700,17 +716,21 @@ async def create_user_profile(payload: ProfileCreate, response: Response) -> dic
 
 
 @app.post("/api/profile/login")
-async def sign_in_profile(payload: ProfileLogin, response: Response) -> dict:
+async def sign_in_profile(
+    payload: ProfileLogin, request: Request, response: Response
+) -> dict:
     """Sign in using unique username and passkey."""
     profile = login_profile(payload.username, payload.passkey)
     if profile is None:
         raise HTTPException(status_code=401, detail="Invalid username or passkey.")
-    token = _issue_session_cookie(response, profile["id"])
+    token = _issue_session_cookie(response, profile["id"], request)
     return {"active_profile": profile, "session_token": token}
 
 
 @app.post("/api/profile/switch")
-async def switch_profile_session(payload: ProfileSwitchRequest, response: Response) -> dict:
+async def switch_profile_session(
+    payload: ProfileSwitchRequest, request: Request, response: Response
+) -> dict:
     """Switch active account by verifying a previously issued session token."""
     token = payload.session_token.strip()
     profile = get_profile_by_session(token)
@@ -722,17 +742,17 @@ async def switch_profile_session(payload: ProfileSwitchRequest, response: Respon
     response.set_cookie(
         key=SESSION_COOKIE,
         value=token,
-        httponly=True,
-        samesite="lax",
-        path="/",
         max_age=30 * 86400,
+        **_cookie_security(request),
     )
     set_active_profile(profile["id"])
     return {"active_profile": profile, "session_token": token}
 
 
 @app.post("/api/profile/recover")
-async def recover_profile_passkey(payload: ProfileRecover, response: Response) -> dict:
+async def recover_profile_passkey(
+    payload: ProfileRecover, request: Request, response: Response
+) -> dict:
     """Reset a forgotten passkey using the user's recovery code."""
     result = reset_passkey_with_recovery(
         payload.username,
@@ -742,7 +762,7 @@ async def recover_profile_passkey(payload: ProfileRecover, response: Response) -
     if result is None:
         raise HTTPException(status_code=401, detail="Invalid username or recovery code.")
     profile, new_recovery_code = result
-    token = _issue_session_cookie(response, profile["id"])
+    token = _issue_session_cookie(response, profile["id"], request)
     return {
         "active_profile": profile,
         "recovery_code": new_recovery_code,
@@ -800,7 +820,8 @@ async def logout_user_profile(request: Request, response: Response) -> dict:
     token = _extract_session_token(request)
     if token:
         delete_session(token)
-    response.delete_cookie(SESSION_COOKIE, path="/")
+    sec = _cookie_security(request)
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite=sec["samesite"], secure=sec["secure"])
     set_active_profile(None)
     return {"active_profile": None}
 
@@ -876,7 +897,8 @@ async def remove_user_profile(profile_id: str, request: Request, response: Respo
     if active["id"] != profile_id:
         raise HTTPException(status_code=403, detail="You can only delete your own profile.")
     delete_profile(profile_id)
-    response.delete_cookie(SESSION_COOKIE, path="/")
+    sec = _cookie_security(request)
+    response.delete_cookie(SESSION_COOKIE, path="/", samesite=sec["samesite"], secure=sec["secure"])
     return {"active_profile": None}
 
 
@@ -1320,7 +1342,9 @@ async def admin_auth_status(request: Request) -> dict:
 
 
 @app.post("/api/admin/login")
-async def admin_portal_login(payload: AdminLoginRequest, response: Response) -> dict:
+async def admin_portal_login(
+    payload: AdminLoginRequest, request: Request, response: Response
+) -> dict:
     """Authenticate into the secret Admin Portal with the admin password."""
     if not verify_admin_password(payload.password):
         raise HTTPException(status_code=401, detail="Invalid admin password.")
@@ -1328,12 +1352,10 @@ async def admin_portal_login(payload: AdminLoginRequest, response: Response) -> 
     response.set_cookie(
         key=ADMIN_COOKIE,
         value=token,
-        httponly=True,
-        samesite="lax",
-        path="/",
         max_age=12 * 3600,
+        **_cookie_security(request),
     )
-    return {"authenticated": True}
+    return {"authenticated": True, "admin_token": token}
 
 
 @app.post("/api/admin/logout")
@@ -1342,7 +1364,8 @@ async def admin_portal_logout(request: Request, response: Response) -> dict:
     token = _extract_admin_token(request)
     if token:
         delete_admin_session(token)
-    response.delete_cookie(ADMIN_COOKIE, path="/")
+    sec = _cookie_security(request)
+    response.delete_cookie(ADMIN_COOKIE, path="/", samesite=sec["samesite"], secure=sec["secure"])
     return {"authenticated": False}
 
 
@@ -1400,7 +1423,7 @@ async def admin_impersonate_user(
     profile = get_profile(user_id)
     if profile is None:
         raise HTTPException(status_code=404, detail="User not found")
-    token = _issue_session_cookie(response, profile["id"])
+    token = _issue_session_cookie(response, profile["id"], request)
     return {
         "active_profile": profile,
         "session_token": token,

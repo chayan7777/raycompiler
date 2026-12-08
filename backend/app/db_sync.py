@@ -89,10 +89,14 @@ def _b2_authorize(
     download_url = str(
         storage_api.get("downloadUrl") or data.get("downloadUrl") or ""
     ).rstrip("/")
-    bucket_id = str(storage_api.get("bucketId") or "")
-    if not bucket_id:
-        allowed = data.get("allowed") or {}
-        bucket_id = str(allowed.get("bucketId") or "")
+    storage_allowed = storage_api.get("allowed") or {}
+    root_allowed = data.get("allowed") or {}
+    bucket_id = str(
+        storage_api.get("bucketId")
+        or storage_allowed.get("bucketId")
+        or root_allowed.get("bucketId")
+        or ""
+    )
 
     if not bucket_id:
         account_id = str(data.get("accountId") or "")
@@ -146,10 +150,10 @@ def _b2_upload_snapshot(
         auth_token, api_url, _download_url, bucket_id = _b2_authorize(
             client, key_id, app_key, bucket_name
         )
-        up_url_resp = client.post(
+        up_url_resp = client.get(
             f"{api_url}/b2api/v3/b2_get_upload_url",
             headers={"Authorization": auth_token},
-            json={"bucketId": bucket_id},
+            params={"bucketId": bucket_id},
         )
         up_url_resp.raise_for_status()
         up_info = up_url_resp.json()
@@ -257,6 +261,7 @@ def restore_database_if_needed(
             _restored_paths.add(resolved)
             return False
 
+        b2_error = False
         if has_b2:
             try:
                 payload = _b2_download_snapshot(key_id, app_key, bucket, obj_name)
@@ -265,6 +270,7 @@ def restore_database_if_needed(
                     _restored_paths.add(resolved)
                     return True
             except Exception as exc:
+                b2_error = True
                 logger.warning("Failed to restore SQLite snapshot from Backblaze B2: %s", exc)
 
         if url:
@@ -294,7 +300,8 @@ def restore_database_if_needed(
                 logger.warning("Failed to restore SQLite snapshot from DATABASE_URL: %s", exc)
                 return False
 
-        _restored_paths.add(resolved)
+        if not b2_error:
+            _restored_paths.add(resolved)
         return False
 
 

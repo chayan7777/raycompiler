@@ -715,6 +715,7 @@ async def create_user_profile(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     token = _issue_session_cookie(response, profile["id"], request)
+    flush_snapshot_sync(settings.database_path, timeout_seconds=5.0)
     return {
         "active_profile": profile,
         "recovery_code": recovery_code,
@@ -731,6 +732,7 @@ async def sign_in_profile(
     if profile is None:
         raise HTTPException(status_code=401, detail="Invalid username or passkey.")
     token = _issue_session_cookie(response, profile["id"], request)
+    flush_snapshot_sync(settings.database_path, timeout_seconds=5.0)
     return {"active_profile": profile, "session_token": token}
 
 
@@ -770,6 +772,7 @@ async def recover_profile_passkey(
         raise HTTPException(status_code=401, detail="Invalid username or recovery code.")
     profile, new_recovery_code = result
     token = _issue_session_cookie(response, profile["id"], request)
+    flush_snapshot_sync(settings.database_path, timeout_seconds=5.0)
     return {
         "active_profile": profile,
         "recovery_code": new_recovery_code,
@@ -905,6 +908,7 @@ async def change_user_profile_password(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Profile not found")
+    flush_snapshot_sync(settings.database_path, timeout_seconds=5.0)
     return {
         "changed": True,
         "message": "Password updated successfully.",

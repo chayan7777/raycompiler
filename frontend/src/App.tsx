@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import rayLogo from "./assets/ray-logo.png";
 import {
+  ApiError,
   deleteProject,
   fetchAccountWorkspace,
   fetchLanguages,
@@ -820,7 +821,9 @@ export function App() {
             }
             void refreshProjects();
           } catch (err) {
-            setSavedAccounts(removeSavedAccount(account.id));
+            if (err instanceof ApiError && err.status === 401) {
+              setSavedAccounts(removeSavedAccount(account.id));
+            }
             throw err;
           }
         }}

@@ -51,6 +51,14 @@ function writeToken(key: string, token: string | null | undefined): void {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resolvedUrl = API_BASE && url.startsWith("/") ? `${API_BASE}${url}` : url;
   const sessionToken = readToken(SESSION_TOKEN_KEY);
@@ -72,6 +80,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(resolvedUrl, fetchInit);
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      response = await fetch(resolvedUrl, fetchInit);
+    }
   } catch (err) {
     // Retry once on transient socket/keep-alive resets before surfacing a network error.
     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -94,7 +106,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       typeof errBody?.detail === "string"
         ? errBody.detail
         : `Request failed with status ${response.status}`;
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
   return response.json() as Promise<T>;
 }

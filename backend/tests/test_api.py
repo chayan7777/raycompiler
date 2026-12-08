@@ -2010,9 +2010,20 @@ class RayCompilerTests(unittest.TestCase):
                                 "storageApi": {
                                     "apiUrl": "https://api.b2.example",
                                     "downloadUrl": "https://dl.b2.example",
-                                    "bucketId": "bucket-123",
+                                    "allowed": {
+                                        "bucketId": "bucket-123",
+                                        "bucketName": "raycompiler-data",
+                                    },
                                 }
                             },
+                        },
+                    )
+                if url.endswith("/b2_get_upload_url"):
+                    return FakeB2Response(
+                        200,
+                        {
+                            "uploadUrl": "https://upload.b2.example/upload/1",
+                            "authorizationToken": "up-tok",
                         },
                     )
                 if "/file/raycompiler-data/" in url:
@@ -2024,14 +2035,6 @@ class RayCompilerTests(unittest.TestCase):
                 return FakeB2Response(404)
 
             def post(self, url: str, headers=None, content: bytes = b"", **_kwargs):
-                if url.endswith("/b2_get_upload_url"):
-                    return FakeB2Response(
-                        200,
-                        {
-                            "uploadUrl": "https://upload.b2.example/upload/1",
-                            "authorizationToken": "up-tok",
-                        },
-                    )
                 if url == "https://upload.b2.example/upload/1":
                     assert headers is not None
                     expected_sha1 = hashlib.sha1(content).hexdigest()

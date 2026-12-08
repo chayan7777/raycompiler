@@ -278,7 +278,7 @@ def restore_database_if_needed(
     b2_bucket_name: Optional[str] = None,
     b2_object_name: Optional[str] = None,
 ) -> bool:
-    """Restore the SQLite database from Backblaze B2 or PostgreSQL on cold boot."""
+    """Restore the SQLite database from PostgreSQL (if configured) or Backblaze B2 on cold boot."""
     url = (database_url if database_url is not None else settings.database_url).strip()
     key_id, app_key, bucket, obj_name = _b2_settings(
         b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
@@ -295,18 +295,7 @@ def restore_database_if_needed(
             _restored_paths.add(resolved)
             return False
 
-        b2_error = False
-        if has_b2:
-            try:
-                payload = _b2_download_snapshot(key_id, app_key, bucket, obj_name)
-                if payload:
-                    _write_restored_db(db_path, payload)
-                    _restored_paths.add(resolved)
-                    return True
-            except Exception as exc:
-                b2_error = True
-                logger.warning("Failed to restore SQLite snapshot from Backblaze B2: %s", exc)
-
+        pg_error = False
         if url:
             try:
                 with closing(_pg_connect(url)) as pg:
@@ -331,10 +320,22 @@ def restore_database_if_needed(
                         _restored_paths.add(resolved)
                         return True
             except Exception as exc:
+                pg_error = True
                 logger.warning("Failed to restore SQLite snapshot from DATABASE_URL: %s", exc)
-                return False
 
-        if not b2_error:
+        b2_error = False
+        if has_b2:
+            try:
+                payload = _b2_download_snapshot(key_id, app_key, bucket, obj_name)
+                if payload:
+                    _write_restored_db(db_path, payload)
+                    _restored_paths.add(resolved)
+                    return True
+            except Exception as exc:
+                b2_error = True
+                logger.warning("Failed to restore SQLite snapshot from Backblaze B2: %s", exc)
+
+        if not pg_error and not b2_error:
             _restored_paths.add(resolved)
         return False
 

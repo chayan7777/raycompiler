@@ -5,9 +5,9 @@ import {
   LayoutDashboard,
   Moon,
   Sun,
-  Terminal,
   User,
 } from "lucide-react";
+import rayLogo from "./assets/ray-logo.png";
 import {
   deleteProject,
   fetchAccountWorkspace,
@@ -504,8 +504,11 @@ export function App() {
             onClick={hasSeenWelcome() ? handleGoLanding : handleGoWelcome}
           >
             <div className="brand-logo" aria-hidden="true">
-              <Terminal size={17} strokeWidth={2.2} />
-              <sup className="brand-logo-sup">RC</sup>
+              <img
+                src={rayLogo}
+                alt="Ray Compiler logo"
+                className="brand-logo-img"
+              />
             </div>
             <span className="brand-name">Ray Compiler</span>
           </button>

@@ -7,10 +7,10 @@ import {
   LogIn,
   ShieldCheck,
   Sparkles,
-  Terminal,
   UserPlus,
   Zap,
 } from "lucide-react";
+import rayLogo from "../assets/ray-logo.png";
 import type { LanguageSpec, UserProfile } from "../types";
 import { LanguageLogo } from "./LanguageLogo";
 
@@ -25,8 +25,11 @@ export function WelcomeView({ languages, onStart }: WelcomeViewProps) {
       <section className="welcome-card">
         <div className="welcome-emblem-row">
           <div className="welcome-emblem-box" aria-hidden="true">
-            <Terminal size={24} strokeWidth={2.2} />
-            <sup className="welcome-emblem-sup">RC</sup>
+            <img
+              src={rayLogo}
+              alt="Ray Compiler logo"
+              className="brand-logo-img"
+            />
           </div>
           <span className="tech-tag tech-tag-cyan">
             <Sparkles size={13} />

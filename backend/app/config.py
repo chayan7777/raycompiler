@@ -20,6 +20,11 @@ class Settings:
     max_output_chars: int
     database_path: Path
     database_url: str = ""
+    b2_key_id: str = ""
+    b2_application_key: str = ""
+    b2_bucket_name: str = ""
+    b2_object_name: str = "ray_compiler_snapshot.db.zlib"
+    public_frontend_url: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""
@@ -53,6 +58,12 @@ class Settings:
             max_output_chars=max(1024, min(max_chars, 262144)),
             database_path=db_path,
             database_url=db_url,
+            b2_key_id=os.getenv("B2_KEY_ID", "").strip(),
+            b2_application_key=os.getenv("B2_APPLICATION_KEY", "").strip(),
+            b2_bucket_name=os.getenv("B2_BUCKET_NAME", "").strip(),
+            b2_object_name=os.getenv("B2_OBJECT_NAME", "ray_compiler_snapshot.db.zlib").strip()
+            or "ray_compiler_snapshot.db.zlib",
+            public_frontend_url=os.getenv("PUBLIC_FRONTEND_URL", "").strip(),
             smtp_host=os.getenv("SMTP_HOST", "").strip(),
             smtp_port=smtp_port,
             smtp_user=os.getenv("SMTP_USER", "").strip(),

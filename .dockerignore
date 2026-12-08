@@ -1,0 +1,8 @@
+.git/
+.github/
+.DS_Store
+backend/.venv/
+backend/.user_libs/
+backend/*.db
+backend/**/__pycache__/
+frontend/

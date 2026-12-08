@@ -1972,6 +1972,140 @@ class RayCompilerTests(unittest.TestCase):
         self.assertEqual(restored_projects[0]["id"], proj["id"])
         self.assertEqual(restored_projects[0]["code"], "print('NEVER_LOST')")
 
+    def test_backblaze_b2_snapshot_sync_and_github_pages_redirect(self) -> None:
+        import hashlib
+        from app import db_sync
+        from app.config import settings
+
+        b2_objects: dict[str, tuple[bytes, str]] = {}
+
+        class FakeB2Response:
+            def __init__(self, status_code: int, json_data=None, content: bytes = b"") -> None:
+                self.status_code = status_code
+                self._json_data = json_data
+                self.content = content
+
+            def json(self):
+                return self._json_data
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+        class FakeB2Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url: str, **_kwargs):
+                if url.endswith("/b2_authorize_account"):
+                    return FakeB2Response(
+                        200,
+                        {
+                            "accountId": "acc-1",
+                            "authorizationToken": "auth-tok",
+                            "apiInfo": {
+                                "storageApi": {
+                                    "apiUrl": "https://api.b2.example",
+                                    "downloadUrl": "https://dl.b2.example",
+                                    "bucketId": "bucket-123",
+                                }
+                            },
+                        },
+                    )
+                if "/file/raycompiler-data/" in url:
+                    obj_name = url.split("/file/raycompiler-data/", 1)[1]
+                    entry = b2_objects.get(obj_name)
+                    if entry is None:
+                        return FakeB2Response(404)
+                    return FakeB2Response(200, content=entry[0])
+                return FakeB2Response(404)
+
+            def post(self, url: str, headers=None, content: bytes = b"", **_kwargs):
+                if url.endswith("/b2_get_upload_url"):
+                    return FakeB2Response(
+                        200,
+                        {
+                            "uploadUrl": "https://upload.b2.example/upload/1",
+                            "authorizationToken": "up-tok",
+                        },
+                    )
+                if url == "https://upload.b2.example/upload/1":
+                    assert headers is not None
+                    expected_sha1 = hashlib.sha1(content).hexdigest()
+                    assert headers["X-Bz-Content-Sha1"] == expected_sha1
+                    obj_name = headers["X-Bz-File-Name"]
+                    b2_objects[obj_name] = (bytes(content), expected_sha1)
+                    return FakeB2Response(200, {"fileName": obj_name})
+                return FakeB2Response(404)
+
+        prof, _ = database.create_profile(
+            name="B2 User",
+            username="b2user",
+            passkey="b2pass123",
+            email="b2@example.com",
+            db_path=self.test_db,
+        )
+        proj = database.create_project(
+            title="B2 Saved Project",
+            language="python",
+            code="print('B2_OK')",
+            owner_id=prof["id"],
+            db_path=self.test_db,
+        )
+
+        with patch.object(db_sync, "_b2_http_client", side_effect=lambda: FakeB2Client()):
+            ok = db_sync.sync_database_snapshot(
+                self.test_db,
+                database_url="",
+                b2_key_id="key-1",
+                b2_application_key="secret-1",
+                b2_bucket_name="raycompiler-data",
+                b2_object_name="ray_compiler_snapshot.db.zlib",
+            )
+            self.assertTrue(ok)
+            self.assertIn("ray_compiler_snapshot.db.zlib", b2_objects)
+
+            # Wipe local SQLite file completely and restore from Backblaze B2
+            self.test_db.unlink()
+            restored = db_sync.restore_database_if_needed(
+                self.test_db,
+                database_url="",
+                force=True,
+                b2_key_id="key-1",
+                b2_application_key="secret-1",
+                b2_bucket_name="raycompiler-data",
+                b2_object_name="ray_compiler_snapshot.db.zlib",
+            )
+            self.assertTrue(restored)
+
+        database.init_db(self.test_db)
+        restored_projects = database.list_projects(owner_id=prof["id"], db_path=self.test_db)
+        self.assertEqual(len(restored_projects), 1)
+        self.assertEqual(restored_projects[0]["id"], proj["id"])
+        self.assertEqual(restored_projects[0]["code"], "print('B2_OK')")
+
+        # PUBLIC_FRONTEND_URL redirects browser root traffic to GitHub Pages while /api/health stays 200
+        from dataclasses import replace as dc_replace
+
+        with patch(
+            "app.main.settings",
+            dc_replace(
+                settings,
+                public_frontend_url="https://thechayanray.github.io/raycompiler/",
+            ),
+        ):
+            redir = self.client.get("/", follow_redirects=False)
+            self.assertEqual(redir.status_code, 307)
+            self.assertEqual(
+                redir.headers.get("location"),
+                "https://thechayanray.github.io/raycompiler/",
+            )
+            api_ok = self.client.get("/api/health")
+            self.assertEqual(api_ok.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

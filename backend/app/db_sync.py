@@ -9,6 +9,7 @@ ephemeral container restarts or free-tier spin-downs.
 
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ import sqlite3
 import tempfile
 import threading
 from typing import Optional
+from urllib.parse import quote
 import zlib
+
+import httpx
 
 from .config import settings
 
@@ -36,6 +40,134 @@ def _pg_connect(database_url: str):
     import psycopg
 
     return psycopg.connect(database_url, connect_timeout=10)
+
+
+def _b2_settings(
+    b2_key_id: Optional[str] = None,
+    b2_application_key: Optional[str] = None,
+    b2_bucket_name: Optional[str] = None,
+    b2_object_name: Optional[str] = None,
+) -> tuple[str, str, str, str]:
+    key_id = (settings.b2_key_id if b2_key_id is None else b2_key_id).strip()
+    app_key = (
+        settings.b2_application_key if b2_application_key is None else b2_application_key
+    ).strip()
+    bucket = (settings.b2_bucket_name if b2_bucket_name is None else b2_bucket_name).strip()
+    obj = (
+        (settings.b2_object_name if b2_object_name is None else b2_object_name).strip()
+        or "ray_compiler_snapshot.db.zlib"
+    )
+    return key_id, app_key, bucket, obj
+
+
+def _has_remote_sync() -> bool:
+    key_id, app_key, bucket, _ = _b2_settings()
+    return bool(settings.database_url.strip()) or bool(key_id and app_key and bucket)
+
+
+def _b2_http_client() -> httpx.Client:
+    return httpx.Client(timeout=20.0)
+
+
+def _b2_authorize(
+    client: httpx.Client,
+    key_id: str,
+    app_key: str,
+    bucket_name: str,
+) -> tuple[str, str, str, str]:
+    """Authorize with Backblaze B2 and return (auth_token, api_url, download_url, bucket_id)."""
+    auth_resp = client.get(
+        "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
+        auth=(key_id, app_key),
+    )
+    auth_resp.raise_for_status()
+    data = auth_resp.json()
+
+    auth_token = str(data.get("authorizationToken") or "")
+    storage_api = (data.get("apiInfo") or {}).get("storageApi") or {}
+    api_url = str(storage_api.get("apiUrl") or data.get("apiUrl") or "").rstrip("/")
+    download_url = str(
+        storage_api.get("downloadUrl") or data.get("downloadUrl") or ""
+    ).rstrip("/")
+    bucket_id = str(storage_api.get("bucketId") or "")
+    if not bucket_id:
+        allowed = data.get("allowed") or {}
+        bucket_id = str(allowed.get("bucketId") or "")
+
+    if not bucket_id:
+        account_id = str(data.get("accountId") or "")
+        list_resp = client.post(
+            f"{api_url}/b2api/v3/b2_list_buckets",
+            headers={"Authorization": auth_token},
+            json={"accountId": account_id, "bucketName": bucket_name},
+        )
+        list_resp.raise_for_status()
+        buckets = list_resp.json().get("buckets") or []
+        for item in buckets:
+            if item.get("bucketName") == bucket_name:
+                bucket_id = str(item.get("bucketId") or "")
+                break
+
+    if not (auth_token and api_url and download_url and bucket_id):
+        raise RuntimeError(f"Could not resolve Backblaze B2 bucket '{bucket_name}'.")
+    return auth_token, api_url, download_url, bucket_id
+
+
+def _b2_download_snapshot(
+    key_id: str,
+    app_key: str,
+    bucket_name: str,
+    object_name: str,
+) -> Optional[bytes]:
+    with _b2_http_client() as client:
+        auth_token, _api_url, download_url, _bucket_id = _b2_authorize(
+            client, key_id, app_key, bucket_name
+        )
+        encoded_obj = quote(object_name, safe="/")
+        resp = client.get(
+            f"{download_url}/file/{quote(bucket_name, safe='')}/{encoded_obj}",
+            headers={"Authorization": auth_token},
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return bytes(resp.content)
+
+
+def _b2_upload_snapshot(
+    payload: bytes,
+    key_id: str,
+    app_key: str,
+    bucket_name: str,
+    object_name: str,
+) -> bool:
+    sha1_hex = hashlib.sha1(payload).hexdigest()
+    with _b2_http_client() as client:
+        auth_token, api_url, _download_url, bucket_id = _b2_authorize(
+            client, key_id, app_key, bucket_name
+        )
+        up_url_resp = client.post(
+            f"{api_url}/b2api/v3/b2_get_upload_url",
+            headers={"Authorization": auth_token},
+            json={"bucketId": bucket_id},
+        )
+        up_url_resp.raise_for_status()
+        up_info = up_url_resp.json()
+        upload_url = str(up_info["uploadUrl"])
+        upload_token = str(up_info["authorizationToken"])
+
+        up_resp = client.post(
+            upload_url,
+            headers={
+                "Authorization": upload_token,
+                "X-Bz-File-Name": quote(object_name, safe="/"),
+                "Content-Type": "application/octet-stream",
+                "X-Bz-Content-Sha1": sha1_hex,
+            },
+            content=payload,
+        )
+        up_resp.raise_for_status()
+        return True
 
 
 def _export_sqlite_snapshot_bytes(db_path: Path) -> bytes:
@@ -91,14 +223,30 @@ def _db_has_user_data(db_path: Path) -> bool:
     return False
 
 
+def _write_restored_db(db_path: Path, payload: bytes) -> None:
+    raw_sqlite = _decode_snapshot_bytes(payload)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.with_suffix(".restore.tmp")
+    tmp_path.write_bytes(raw_sqlite)
+    os.replace(tmp_path, db_path)
+
+
 def restore_database_if_needed(
     db_path: Path,
     database_url: Optional[str] = None,
     force: bool = False,
+    b2_key_id: Optional[str] = None,
+    b2_application_key: Optional[str] = None,
+    b2_bucket_name: Optional[str] = None,
+    b2_object_name: Optional[str] = None,
 ) -> bool:
-    """Restore the SQLite database from PostgreSQL on cold boot / wiped ephemeral disk."""
+    """Restore the SQLite database from Backblaze B2 or PostgreSQL on cold boot."""
     url = (database_url if database_url is not None else settings.database_url).strip()
-    if not url:
+    key_id, app_key, bucket, obj_name = _b2_settings(
+        b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
+    )
+    has_b2 = bool(key_id and app_key and bucket)
+    if not url and not has_b2:
         return False
 
     resolved = db_path.resolve()
@@ -109,6 +257,78 @@ def restore_database_if_needed(
             _restored_paths.add(resolved)
             return False
 
+        if has_b2:
+            try:
+                payload = _b2_download_snapshot(key_id, app_key, bucket, obj_name)
+                if payload:
+                    _write_restored_db(db_path, payload)
+                    _restored_paths.add(resolved)
+                    return True
+            except Exception as exc:
+                logger.warning("Failed to restore SQLite snapshot from Backblaze B2: %s", exc)
+
+        if url:
+            try:
+                with closing(_pg_connect(url)) as pg:
+                    with pg.cursor() as cur:
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS ray_compiler_snapshots (
+                                id TEXT PRIMARY KEY,
+                                payload BYTEA NOT NULL,
+                                updated_at TEXT NOT NULL
+                            )
+                            """
+                        )
+                        pg.commit()
+                        cur.execute(
+                            "SELECT payload FROM ray_compiler_snapshots WHERE id = %s",
+                            (SNAPSHOT_ID,),
+                        )
+                        row = cur.fetchone()
+                    if row and row[0]:
+                        _write_restored_db(db_path, bytes(row[0]))
+                        _restored_paths.add(resolved)
+                        return True
+            except Exception as exc:
+                logger.warning("Failed to restore SQLite snapshot from DATABASE_URL: %s", exc)
+                return False
+
+        _restored_paths.add(resolved)
+        return False
+
+
+def sync_database_snapshot(
+    db_path: Path,
+    database_url: Optional[str] = None,
+    b2_key_id: Optional[str] = None,
+    b2_application_key: Optional[str] = None,
+    b2_bucket_name: Optional[str] = None,
+    b2_object_name: Optional[str] = None,
+) -> bool:
+    """Upload a consistent compressed SQLite snapshot to Backblaze B2 and/or PostgreSQL."""
+    url = (database_url if database_url is not None else settings.database_url).strip()
+    key_id, app_key, bucket, obj_name = _b2_settings(
+        b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
+    )
+    has_b2 = bool(key_id and app_key and bucket)
+    if (not url and not has_b2) or not db_path.exists():
+        return False
+
+    compressed = _export_sqlite_snapshot_bytes(db_path)
+    if not compressed:
+        return False
+
+    synced_any = False
+    if has_b2:
+        try:
+            if _b2_upload_snapshot(compressed, key_id, app_key, bucket, obj_name):
+                synced_any = True
+        except Exception as exc:
+            logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
+
+    if url:
+        now = datetime.now(timezone.utc).isoformat()
         try:
             with closing(_pg_connect(url)) as pg:
                 with pg.cursor() as cur:
@@ -121,69 +341,22 @@ def restore_database_if_needed(
                         )
                         """
                     )
-                    pg.commit()
                     cur.execute(
-                        "SELECT payload FROM ray_compiler_snapshots WHERE id = %s",
-                        (SNAPSHOT_ID,),
+                        """
+                        INSERT INTO ray_compiler_snapshots (id, payload, updated_at)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (id) DO UPDATE SET
+                            payload = EXCLUDED.payload,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (SNAPSHOT_ID, compressed, now),
                     )
-                    row = cur.fetchone()
-                if row and row[0]:
-                    raw_sqlite = _decode_snapshot_bytes(bytes(row[0]))
-                    db_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_path = db_path.with_suffix(".restore.tmp")
-                    tmp_path.write_bytes(raw_sqlite)
-                    os.replace(tmp_path, db_path)
-                    _restored_paths.add(resolved)
-                    return True
+                pg.commit()
+            synced_any = True
         except Exception as exc:
-            logger.warning("Failed to restore SQLite snapshot from DATABASE_URL: %s", exc)
-            return False
+            logger.warning("Failed to sync SQLite snapshot to DATABASE_URL: %s", exc)
 
-        _restored_paths.add(resolved)
-        return False
-
-
-def sync_database_snapshot(
-    db_path: Path,
-    database_url: Optional[str] = None,
-) -> bool:
-    """Upload a consistent compressed SQLite snapshot to PostgreSQL."""
-    url = (database_url if database_url is not None else settings.database_url).strip()
-    if not url or not db_path.exists():
-        return False
-
-    compressed = _export_sqlite_snapshot_bytes(db_path)
-    if not compressed:
-        return False
-
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        with closing(_pg_connect(url)) as pg:
-            with pg.cursor() as cur:
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS ray_compiler_snapshots (
-                        id TEXT PRIMARY KEY,
-                        payload BYTEA NOT NULL,
-                        updated_at TEXT NOT NULL
-                    )
-                    """
-                )
-                cur.execute(
-                    """
-                    INSERT INTO ray_compiler_snapshots (id, payload, updated_at)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (id) DO UPDATE SET
-                        payload = EXCLUDED.payload,
-                        updated_at = EXCLUDED.updated_at
-                    """,
-                    (SNAPSHOT_ID, compressed, now),
-                )
-            pg.commit()
-        return True
-    except Exception as exc:
-        logger.warning("Failed to sync SQLite snapshot to DATABASE_URL: %s", exc)
-        return False
+    return synced_any
 
 
 def _run_sync_loop(db_path: Path) -> None:
@@ -205,9 +378,9 @@ def _run_sync_loop(db_path: Path) -> None:
 
 
 def schedule_snapshot_sync(db_path: Path) -> None:
-    """Coalesce and asynchronously upload database writes to PostgreSQL."""
+    """Coalesce and asynchronously upload database writes to configured remote storage."""
     global _sync_in_progress, _sync_dirty, _active_worker
-    if not settings.database_url:
+    if not _has_remote_sync():
         return
     with _lock:
         _sync_dirty = True
@@ -227,7 +400,7 @@ def schedule_snapshot_sync(db_path: Path) -> None:
 def flush_snapshot_sync(db_path: Optional[Path] = None, timeout_seconds: float = 10.0) -> None:
     """Wait for any in-flight sync and perform one final synchronous snapshot upload."""
     target = db_path or settings.database_path
-    if not settings.database_url:
+    if not _has_remote_sync():
         return
     with _lock:
         worker = _active_worker

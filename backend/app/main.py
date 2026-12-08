@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -1462,17 +1462,22 @@ async def admin_remove_user(user_id: str, request: Request) -> dict:
 
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
-if FRONTEND_DIST.exists():
+if FRONTEND_DIST.exists() and not settings.public_frontend_url:
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    async def serve_spa(full_path: str):
-        """Serve the built React SPA for non-API routes."""
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404, detail="API endpoint not found")
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_spa(full_path: str):
+    """Redirect UI traffic to GitHub Pages when configured, else serve local SPA/API info."""
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found")
+    if settings.public_frontend_url:
+        return RedirectResponse(url=settings.public_frontend_url, status_code=307)
+    if FRONTEND_DIST.exists():
         candidate = (FRONTEND_DIST / full_path).resolve()
         if full_path and candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST):
             return FileResponse(candidate)
         return FileResponse(FRONTEND_DIST / "index.html")
+    return {"service": "ray-compiler-api", "status": "ok"}

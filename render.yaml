@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: raycompiler
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: EXECUTION_MODE
+        value: hybrid
+      - key: EXECUTION_TIMEOUT_SECONDS
+        value: "30"
+      - key: DATABASE_PATH
+        value: /tmp/ray_compiler.db
+      - key: PUBLIC_FRONTEND_URL
+        value: https://thechayanray.github.io/raycompiler/
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      - key: B2_BUCKET_NAME
+        sync: false
+      - key: B2_OBJECT_NAME
+        value: ray_compiler_snapshot.db.zlib

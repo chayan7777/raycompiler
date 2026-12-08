@@ -173,6 +173,7 @@ export function EditorWorkspace({
   const [preFixCode, setPreFixCode] = useState<string | null>(null);
   const [showDiffPreview, setShowDiffPreview] = useState(true);
   const [outputTab, setOutputTab] = useState<"all" | "console" | "plots">("all");
+  const [mobilePane, setMobilePane] = useState<"code" | "output" | "debug">("code");
   const [htmlConsoleLogs, setHtmlConsoleLogs] = useState<string[]>([]);
   const [inspectedPlot, setInspectedPlot] = useState<{ src: string; index: number } | null>(null);
   const [showOtherLangs, setShowOtherLangs] = useState(false);
@@ -503,6 +504,9 @@ export function EditorWorkspace({
       if (isScanningBugs) return;
       setIsScanningBugs(true);
       setBugFinderCollapsed(false);
+      if (window.innerWidth <= 900) {
+        setMobilePane("debug");
+      }
       setAiFixSummary(null);
       setBugFilter("all");
       setErrorBanner(null);
@@ -529,6 +533,9 @@ export function EditorWorkspace({
 
   const jumpToEditorLine = useCallback((lineNumber: number | null) => {
     if (!lineNumber || lineNumber < 1) return;
+    if (window.innerWidth <= 900) {
+      setMobilePane("code");
+    }
     const editor = editorInstanceRef.current;
     if (!editor) return;
     editor.revealLineInCenter(lineNumber);
@@ -541,6 +548,9 @@ export function EditorWorkspace({
       if (isDebuggingAi || isReadOnly) return;
       setIsDebuggingAi(true);
       setBugFinderCollapsed(false);
+      if (window.innerWidth <= 900) {
+        setMobilePane("debug");
+      }
       setErrorBanner(null);
       setAiFixedLines([]);
       const snapshotBefore = code;
@@ -657,6 +667,9 @@ export function EditorWorkspace({
       if (isRunning) return;
       const targetCode = codeOverride ?? code;
       execStreamRef.current?.close();
+      if (window.innerWidth <= 900) {
+        setMobilePane("output");
+      }
       setIsRunning(true);
       setExecutionPhase("running");
       setResult(null);
@@ -777,6 +790,9 @@ export function EditorWorkspace({
       ],
     });
     setBugFinderCollapsed(false);
+    if (window.innerWidth <= 900) {
+      setMobilePane("output");
+    }
   }, [languageId, debugMode, currentSpec?.name]);
 
   const handleRun = useCallback(async () => {
@@ -1248,7 +1264,54 @@ export function EditorWorkspace({
           )}
         </div>
 
-        <div className="workspace-panes">
+        <div className="mobile-pane-switcher" role="tablist" aria-label="Editor sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === "code"}
+            className={`mobile-pane-tab ${mobilePane === "code" ? "active" : ""}`}
+            onClick={() => setMobilePane("code")}
+          >
+            <TerminalSquare size={14} />
+            <span>Code</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === "output"}
+            className={`mobile-pane-tab ${mobilePane === "output" ? "active" : ""}`}
+            onClick={() => setMobilePane("output")}
+          >
+            <Play size={14} />
+            <span>Output</span>
+            {(result || isRunning || liveStdout || liveStderr) && (
+              <span
+                className={`mobile-pane-dot ${
+                  result?.status === "runtime_error" || result?.status === "compile_error"
+                    ? "err"
+                    : "ok"
+                }`}
+              />
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobilePane === "debug"}
+            className={`mobile-pane-tab ${mobilePane === "debug" ? "active" : ""}`}
+            onClick={() => setMobilePane("debug")}
+          >
+            <Bug size={14} />
+            <span>Debugger</span>
+            {bugReport && (
+              <span className={`mobile-pane-count ${bugReport.clean ? "ok" : "warn"}`}>
+                {bugReport.clean ? "OK" : bugReport.bug_count}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <div className={`workspace-panes mobile-pane-${mobilePane}`}>
         <section className="editor-pane" aria-label="Code editor">
           <div className="pane-header editor-pane-header">
             <span className="editor-file-meta">
@@ -1273,15 +1336,32 @@ export function EditorWorkspace({
 
             <div className="editor-pane-actions">
               {!isReadOnly && (
-                <button
-                  type="button"
-                  className="console-action-btn"
-                  onClick={handleResetTemplate}
-                  title="Reset code to language starter template"
-                >
-                  <RotateCcw size={13} />
-                  Reset
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="console-action-btn"
+                    onClick={() => {
+                      setCode("");
+                      setResult(null);
+                      setBugReport(null);
+                      setAiFixSummary(null);
+                    }}
+                    disabled={!code}
+                    title="Clear code in editor"
+                  >
+                    <Eraser size={13} />
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    className="console-action-btn"
+                    onClick={handleResetTemplate}
+                    title="Reset code to language starter template"
+                  >
+                    <RotateCcw size={13} />
+                    Reset
+                  </button>
+                </>
               )}
               <button
                 type="button"

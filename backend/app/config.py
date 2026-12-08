@@ -19,6 +19,7 @@ class Settings:
     execution_timeout_seconds: int
     max_output_chars: int
     database_path: Path
+    database_url: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""
@@ -36,6 +37,10 @@ class Settings:
         if not db_path.is_absolute():
             db_path = BASE_DIR / db_path
 
+        db_url = os.getenv("DATABASE_URL", "").strip()
+        if db_url.startswith("postgres://"):
+            db_url = "postgresql://" + db_url[len("postgres://") :]
+
         timeout = int(os.getenv("EXECUTION_TIMEOUT_SECONDS", "30"))
         max_chars = int(os.getenv("MAX_OUTPUT_CHARS", "65536"))
         smtp_port = int(os.getenv("SMTP_PORT", "587"))
@@ -47,6 +52,7 @@ class Settings:
             execution_timeout_seconds=max(1, min(timeout, 120)),
             max_output_chars=max(1024, min(max_chars, 262144)),
             database_path=db_path,
+            database_url=db_url,
             smtp_host=os.getenv("SMTP_HOST", "").strip(),
             smtp_port=smtp_port,
             smtp_user=os.getenv("SMTP_USER", "").strip(),

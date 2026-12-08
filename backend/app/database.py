@@ -4,12 +4,14 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+from pathlib import Path
 import secrets
 import sqlite3
 from typing import Any, Iterator, Optional
 import uuid
 
 from .config import settings
+from .db_sync import restore_database_if_needed, schedule_snapshot_sync
 
 VALID_VISIBILITY = {"private", "public"}
 VALID_PUBLIC_ACCESS = {"view", "edit"}
@@ -66,8 +68,12 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) 
 
 def init_db(db_path=settings.database_path) -> None:
     """Initialize SQLite schema and safe column migrations."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db_path)) as conn:
+    target_path = Path(db_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.resolve() == settings.database_path.resolve():
+        restore_database_if_needed(target_path)
+    with closing(sqlite3.connect(target_path, timeout=30.0)) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -260,10 +266,18 @@ def init_db(db_path=settings.database_path) -> None:
 @contextmanager
 def get_conn(db_path=settings.database_path) -> Iterator[sqlite3.Connection]:
     """Yield a SQLite connection with Row factory enabled."""
-    conn = sqlite3.connect(db_path)
+    target_path = Path(db_path)
+    conn = sqlite3.connect(target_path, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.row_factory = sqlite3.Row
+    before_changes = conn.total_changes
     try:
         yield conn
+        if (
+            conn.total_changes > before_changes
+            and target_path.resolve() == settings.database_path.resolve()
+        ):
+            schedule_snapshot_sync(target_path)
     finally:
         conn.close()
 

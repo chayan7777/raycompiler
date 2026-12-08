@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import settings
+from .db_sync import flush_snapshot_sync
 from .database import (
     VALID_PUBLIC_ACCESS,
     VALID_VISIBILITY,
@@ -79,9 +80,10 @@ from .runner import execute_code, execute_interactive_ws
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Ensure SQLite tables exist on startup."""
+    """Ensure SQLite tables exist on startup and flush cloud snapshot on shutdown."""
     init_db()
     yield
+    flush_snapshot_sync(settings.database_path)
 
 
 app = FastAPI(

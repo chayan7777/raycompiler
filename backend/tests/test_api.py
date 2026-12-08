@@ -1802,6 +1802,85 @@ class RayCompilerTests(unittest.TestCase):
         traversal = self.client.get("/api/html/vendor/../../secret.txt")
         self.assertEqual(traversal.status_code, 404)
 
+    def test_database_snapshot_sync_and_restore_across_container_reset(self) -> None:
+        from app import db_sync
+
+        stored_rows: dict[str, bytes] = {}
+
+        class FakeCursor:
+            def __init__(self) -> None:
+                self._result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql: str, params=None):
+                norm = " ".join(sql.split()).lower()
+                if "insert into ray_compiler_snapshots" in norm and params:
+                    stored_rows[params[0]] = bytes(params[1])
+                elif "select payload from ray_compiler_snapshots" in norm and params:
+                    val = stored_rows.get(params[0])
+                    self._result = (val,) if val is not None else None
+
+            def fetchone(self):
+                return self._result
+
+        class FakePgConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                return None
+
+            def close(self):
+                return None
+
+        # 1) Create profile, session, project, and chat message in SQLite
+        prof, _ = database.create_profile(
+            name="Persistent User",
+            username="persistuser",
+            passkey="secret123",
+            email="persist@example.com",
+            db_path=self.test_db,
+        )
+        tok = database.create_session(prof["id"], db_path=self.test_db)
+        proj = database.create_project(
+            title="Saved Forever App",
+            language="python",
+            code="print('NEVER_LOST')",
+            owner_id=prof["id"],
+            db_path=self.test_db,
+        )
+
+        fake_url = "postgresql://raycompiler:pass@db.internal:5432/raycompiler"
+        with patch.object(db_sync, "_pg_connect", side_effect=lambda _u: FakePgConn()):
+            synced = db_sync.sync_database_snapshot(self.test_db, database_url=fake_url)
+            self.assertTrue(synced)
+            self.assertIn("primary", stored_rows)
+
+            # 2) Simulate ephemeral container wipe (delete local .db file completely)
+            self.test_db.unlink()
+            self.assertFalse(self.test_db.exists())
+
+            # 3) Restore on cold startup and confirm every record is intact
+            restored = db_sync.restore_database_if_needed(
+                self.test_db, database_url=fake_url, force=True
+            )
+            self.assertTrue(restored)
+            self.assertTrue(self.test_db.exists())
+
+        database.init_db(self.test_db)
+        restored_prof = database.get_profile_by_session(tok, db_path=self.test_db)
+        self.assertIsNotNone(restored_prof)
+        self.assertEqual(restored_prof["username"], "persistuser")
+        restored_projects = database.list_projects(owner_id=prof["id"], db_path=self.test_db)
+        self.assertEqual(len(restored_projects), 1)
+        self.assertEqual(restored_projects[0]["id"], proj["id"])
+        self.assertEqual(restored_projects[0]["code"], "print('NEVER_LOST')")
+
 
 if __name__ == "__main__":
     unittest.main()

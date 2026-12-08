@@ -348,12 +348,26 @@ export async function updateProfile(
     avatar_color: string;
     avatar_image: string;
     new_passkey: string;
+    current_passkey: string;
   }>
 ): Promise<ProfileState> {
   return requestJson<ProfileState>(`/api/profile/${id}`, {
     method: "PUT",
     body: JSON.stringify(payload),
   });
+}
+
+export async function changeProfilePassword(payload: {
+  old_password: string;
+  new_password: string;
+}): Promise<ProfileState & { changed?: boolean; message?: string }> {
+  return requestJson<ProfileState & { changed?: boolean; message?: string }>(
+    "/api/profile/change-password",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export async function sendForgotPasswordEmail(

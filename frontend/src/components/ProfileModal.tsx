@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  changeProfilePassword,
   createProfile,
   deleteProfile,
   loginProfile,
@@ -78,7 +79,7 @@ export function ProfileModal({
   onOpenForgotPassword,
 }: ProfileModalProps) {
   const [mode, setMode] = useState<
-    "view" | "choose" | "create" | "login" | "recover" | "edit" | "switch"
+    "view" | "choose" | "create" | "login" | "recover" | "edit" | "password" | "switch"
   >(
     initialAuthMode === "switch"
       ? "switch"
@@ -89,6 +90,10 @@ export function ProfileModal({
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [passkey, setPasskey] = useState("");
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
   const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
   const [email, setEmail] = useState("");
   const [bio, setBio] = useState("");
@@ -114,6 +119,7 @@ export function ProfileModal({
     if (!justOpened) return;
 
     setError(null);
+    setPasswordSuccess(null);
     setConfirmDelete(false);
     setIssuedRecoveryCode(null);
     if (initialAuthMode === "switch") {
@@ -147,7 +153,53 @@ export function ProfileModal({
     setAvatarColor(activeProfile.avatar_color || AVATAR_COLORS[0]);
     setAvatarImage(activeProfile.avatar_image || "");
     setError(null);
+    setPasswordSuccess(null);
     setMode("edit");
+  };
+
+  const startChangePassword = () => {
+    if (!activeProfile) return;
+    setOldPassword("");
+    setNewPassword("");
+    setConfirmNewPassword("");
+    setError(null);
+    setPasswordSuccess(null);
+    setMode("password");
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!oldPassword) {
+      setError("Please enter your old password first.");
+      return;
+    }
+    if (newPassword.length < 4) {
+      setError("New password must be at least 4 characters.");
+      return;
+    }
+    if (confirmNewPassword && newPassword !== confirmNewPassword) {
+      setError("New passwords do not match.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setPasswordSuccess(null);
+    try {
+      const nextState = await changeProfilePassword({
+        old_password: oldPassword,
+        new_password: newPassword,
+      });
+      onProfileStateChange(nextState);
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setPasswordSuccess("Password updated successfully.");
+      setMode("view");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not change password.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleImageFileSelected = async (file?: File | null) => {
@@ -378,6 +430,8 @@ export function ProfileModal({
                 ? "Log In"
                 : mode === "recover"
                 ? "Reset Forgotten Passkey"
+                : mode === "password"
+                ? "Change Password"
                 : mode === "edit"
                 ? "Edit Profile"
                 : "User Profile"}
@@ -634,6 +688,9 @@ export function ProfileModal({
 
         {mode === "view" && activeProfile ? (
           <div className="profile-view-body">
+            {passwordSuccess && (
+              <div className="lib-status-ok">{passwordSuccess}</div>
+            )}
             <div className="profile-hero-card">
               <AvatarBadge
                 name={activeProfile.name}
@@ -680,6 +737,10 @@ export function ProfileModal({
               <button type="button" className="btn btn-primary" onClick={startEdit}>
                 <Edit3 size={15} />
                 Edit Profile
+              </button>
+              <button type="button" className="btn" onClick={startChangePassword}>
+                <KeyRound size={15} />
+                Change Password
               </button>
               <button
                 type="button"
@@ -773,6 +834,88 @@ export function ProfileModal({
               >
                 <KeyRound size={15} />
                 Forgot Password?
+              </button>
+            </div>
+          </form>
+        ) : mode === "password" && activeProfile ? (
+          <form className="profile-form" onSubmit={(e) => void handleChangePassword(e)}>
+            <label className="form-field">
+              <span>Old Password *</span>
+              <input
+                type="password"
+                value={oldPassword}
+                onChange={(e) => {
+                  const nextOld = e.target.value;
+                  setOldPassword(nextOld);
+                  if (!nextOld) {
+                    setNewPassword("");
+                    setConfirmNewPassword("");
+                  }
+                }}
+                placeholder="Type your old password first"
+                required
+                autoFocus
+              />
+            </label>
+
+            <label className="form-field">
+              <span>New Password (min 4 chars) *</span>
+              <input
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder={
+                  oldPassword
+                    ? "Enter your new password"
+                    : "Enter old password above first..."
+                }
+                disabled={!oldPassword}
+                required
+              />
+            </label>
+
+            <label className="form-field">
+              <span>Confirm New Password *</span>
+              <input
+                type="password"
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+                placeholder={
+                  oldPassword
+                    ? "Re-enter your new password"
+                    : "Enter old password above first..."
+                }
+                disabled={!oldPassword}
+                required
+              />
+            </label>
+
+            {!oldPassword && (
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                Type your old password first to unlock the new password fields.
+              </div>
+            )}
+
+            <div className="profile-actions-row">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={saving || !oldPassword || newPassword.length < 4}
+              >
+                <KeyRound size={15} />
+                {saving ? "Updating..." : "Update Password"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setError(null);
+                  setMode("view");
+                }}
+                disabled={saving}
+              >
+                <ArrowLeft size={15} />
+                Back
               </button>
             </div>
           </form>
@@ -924,18 +1067,18 @@ export function ProfileModal({
                 />
               </label>
 
-              <label className="form-field">
-                <span>
-                  {mode === "edit" ? "New Passkey (optional)" : "Passkey (min 4 chars) *"}
-                </span>
-                <input
-                  type="password"
-                  value={passkey}
-                  onChange={(e) => setPasskey(e.target.value)}
-                  placeholder={mode === "edit" ? "Leave blank to keep current" : "Create a passkey"}
-                  required={mode === "create"}
-                />
-              </label>
+              {mode === "create" && (
+                <label className="form-field">
+                  <span>Passkey (min 4 chars) *</span>
+                  <input
+                    type="password"
+                    value={passkey}
+                    onChange={(e) => setPasskey(e.target.value)}
+                    placeholder="Create a passkey"
+                    required
+                  />
+                </label>
+              )}
 
               <label className="form-field">
                 <span>Favorite Language</span>

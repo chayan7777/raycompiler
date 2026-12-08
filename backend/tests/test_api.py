@@ -82,6 +82,12 @@ class RayCompilerTests(unittest.TestCase):
                 lambda pid, **kw: database.update_profile(pid, db_path=self.test_db, **kw),
             ),
             patch(
+                "app.main.change_profile_password",
+                lambda pid, old_pw, new_pw: database.change_profile_password(
+                    pid, old_pw, new_pw, self.test_db
+                ),
+            ),
+            patch(
                 "app.main.set_active_profile",
                 lambda pid: database.set_active_profile(pid, self.test_db),
             ),
@@ -527,6 +533,37 @@ class RayCompilerTests(unittest.TestCase):
             json={"username": "chayan", "passkey": "newpass99"},
         )
         self.assertEqual(relogin.status_code, 200)
+
+        # Change password requires correct old password first
+        wrong_old = self.client.post(
+            "/api/profile/change-password",
+            json={"old_password": "wrongold", "new_password": "changed99"},
+        )
+        self.assertEqual(wrong_old.status_code, 400)
+        bypass_put = self.client.put(
+            f"/api/profile/{pid}",
+            json={"new_passkey": "bypass99"},
+        )
+        self.assertEqual(bypass_put.status_code, 400)
+
+        good_change = self.client.post(
+            "/api/profile/change-password",
+            json={"old_password": "newpass99", "new_password": "changed99"},
+        )
+        self.assertEqual(good_change.status_code, 200, good_change.text)
+        self.assertTrue(good_change.json()["changed"])
+
+        self.client.post("/api/profile/logout")
+        old_login_fail = self.client.post(
+            "/api/profile/login",
+            json={"username": "chayan", "passkey": "newpass99"},
+        )
+        self.assertEqual(old_login_fail.status_code, 401)
+        new_login_ok = self.client.post(
+            "/api/profile/login",
+            json={"username": "chayan", "passkey": "changed99"},
+        )
+        self.assertEqual(new_login_ok.status_code, 200)
 
         removed = self.client.delete(f"/api/profile/{pid}")
         self.assertEqual(removed.status_code, 200)

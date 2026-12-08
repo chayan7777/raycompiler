@@ -25,6 +25,7 @@ from .database import (
     can_view_project,
     cancel_friend_request,
     change_admin_password,
+    change_profile_password,
     clear_chat_messages,
     create_admin_session,
     create_group_chat,
@@ -220,6 +221,14 @@ class ProfileUpdate(BaseModel):
     avatar_color: Optional[str] = Field(default=None, max_length=24)
     avatar_image: Optional[str] = Field(default=None, max_length=2_500_000)
     new_passkey: Optional[str] = Field(default=None, min_length=4, max_length=100)
+    current_passkey: Optional[str] = Field(default=None, max_length=100)
+
+
+class ProfilePasswordChange(BaseModel):
+    """Payload to change a signed-in user's password after verifying old password."""
+
+    old_password: str = Field(..., min_length=1, max_length=100)
+    new_password: str = Field(..., min_length=4, max_length=100)
 
 
 def _validate_avatar_image(raw: Optional[str]) -> Optional[str]:
@@ -824,13 +833,40 @@ async def update_user_profile(profile_id: str, payload: ProfileUpdate, request: 
             avatar_color=payload.avatar_color.strip() if payload.avatar_color is not None else None,
             avatar_image=clean_image,
             new_passkey=payload.new_passkey,
+            current_passkey=payload.current_passkey,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if updated is None:
         raise HTTPException(status_code=404, detail="Profile not found")
     return {"active_profile": updated}
+
+
+@app.post("/api/profile/change-password")
+async def change_user_profile_password(
+    payload: ProfilePasswordChange,
+    request: Request,
+) -> dict:
+    """Change the active user's password after verifying their old password."""
+    active = _require_active_profile(request)
+    try:
+        updated = change_profile_password(
+            active["id"],
+            payload.old_password,
+            payload.new_password,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return {
+        "changed": True,
+        "message": "Password updated successfully.",
+        "active_profile": updated,
+    }
 
 
 @app.delete("/api/profile/{profile_id}")

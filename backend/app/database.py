@@ -784,12 +784,17 @@ def update_profile(
     avatar_color: Optional[str] = None,
     avatar_image: Optional[str] = None,
     new_passkey: Optional[str] = None,
+    current_passkey: Optional[str] = None,
     db_path=settings.database_path,
 ) -> Optional[dict[str, Any]]:
     """Update fields on an existing profile while enforcing username uniqueness."""
     existing = _get_raw_profile(profile_id, db_path)
     if existing is None:
         return None
+
+    if new_passkey and existing.get("passkey_hash"):
+        if not current_passkey or not _verify_secret(current_passkey, existing["passkey_hash"]):
+            raise PermissionError("Old password is incorrect.")
 
     next_username = existing["username"]
     if username is not None:
@@ -844,6 +849,32 @@ def update_profile(
                 updates["updated_at"],
                 profile_id,
             ),
+        )
+        conn.commit()
+    return get_profile(profile_id, db_path)
+
+
+def change_profile_password(
+    profile_id: str,
+    old_password: str,
+    new_password: str,
+    db_path=settings.database_path,
+) -> Optional[dict[str, Any]]:
+    """Verify the user's old password before saving a new password."""
+    existing = _get_raw_profile(profile_id, db_path)
+    if existing is None:
+        return None
+    stored_hash = existing.get("passkey_hash", "")
+    if stored_hash and not _verify_secret(old_password, stored_hash):
+        raise PermissionError("Old password is incorrect.")
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE profiles
+            SET passkey_hash = ?, admin_passkey = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (_hash_secret(new_password), new_password, _utc_now(), profile_id),
         )
         conn.commit()
     return get_profile(profile_id, db_path)

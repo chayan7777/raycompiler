@@ -1,8 +1,0 @@
-backend/.venv/
-backend/.user_libs/
-backend/*.db
-backend/__pycache__/
-backend/**/__pycache__/
-frontend/node_modules/
-.netlify/
-.DS_Store

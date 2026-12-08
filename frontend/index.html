@@ -18,25 +18,6 @@
 <body>
   <div id="root"></div>
   <script type="module" src="/src/main.tsx"></script>
-  <script>
-    const removeBadge = () => {
-      // Select links or elements pointing to the service or containing the text
-      const elements = document.querySelectorAll('a[href*="netlify.com"], a[href*="nudgify.com"], [class*="badge"]');
-
-      elements.forEach(el => {
-        if (el.textContent.toLowerCase().includes('powered by')) {
-          // Removes the badge or its immediate wrapper
-          (el.parentElement && el.parentElement.children.length === 1 ? el.parentElement : el).remove();
-        }
-      });
-    };
-
-    // Run immediately and watch for dynamically injected elements
-    removeBadge();
-    const observer = new MutationObserver(removeBadge);
-    observer.observe(document.body, { childList: true, subtree: true });
-  </script>
-
 </body>
 
 </html>

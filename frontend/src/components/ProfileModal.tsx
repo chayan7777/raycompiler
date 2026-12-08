@@ -23,6 +23,7 @@ import {
   logoutProfile,
   recoverProfilePasskey,
   updateProfile,
+  verifyProfilePassword,
 } from "../api";
 import { getTechStyle } from "../techColors";
 import type {
@@ -93,6 +94,7 @@ export function ProfileModal({
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [passwordStep, setPasswordStep] = useState<"old" | "new" | "done">("old");
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
   const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
   const [email, setEmail] = useState("");
@@ -162,22 +164,44 @@ export function ProfileModal({
     setOldPassword("");
     setNewPassword("");
     setConfirmNewPassword("");
+    setPasswordStep("old");
     setError(null);
     setPasswordSuccess(null);
     setMode("password");
   };
 
-  const handleChangePassword = async (e: React.FormEvent) => {
+  const handleVerifyOldPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!oldPassword) {
       setError("Please enter your old password first.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await verifyProfilePassword(oldPassword);
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setPasswordStep("new");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Old password is incorrect.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!oldPassword) {
+      setError("Please verify your old password first.");
+      setPasswordStep("old");
       return;
     }
     if (newPassword.length < 4) {
       setError("New password must be at least 4 characters.");
       return;
     }
-    if (confirmNewPassword && newPassword !== confirmNewPassword) {
+    if (newPassword !== confirmNewPassword) {
       setError("New passwords do not match.");
       return;
     }
@@ -194,7 +218,7 @@ export function ProfileModal({
       setNewPassword("");
       setConfirmNewPassword("");
       setPasswordSuccess("Password updated successfully.");
-      setMode("view");
+      setPasswordStep("done");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not change password.");
     } finally {
@@ -838,87 +862,141 @@ export function ProfileModal({
             </div>
           </form>
         ) : mode === "password" && activeProfile ? (
-          <form className="profile-form" onSubmit={(e) => void handleChangePassword(e)}>
-            <label className="form-field">
-              <span>Old Password *</span>
-              <input
-                type="password"
-                value={oldPassword}
-                onChange={(e) => {
-                  const nextOld = e.target.value;
-                  setOldPassword(nextOld);
-                  if (!nextOld) {
+          passwordStep === "old" ? (
+            <form className="profile-form" onSubmit={(e) => void handleVerifyOldPassword(e)}>
+              <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                Step 1 of 2 — Enter your current password to continue.
+              </div>
+              <label className="form-field">
+                <span>Old Password *</span>
+                <input
+                  type="password"
+                  value={oldPassword}
+                  onChange={(e) => setOldPassword(e.target.value)}
+                  placeholder="Enter your old password"
+                  required
+                  autoFocus
+                />
+              </label>
+
+              <div className="profile-actions-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={saving || !oldPassword}
+                >
+                  <KeyRound size={15} />
+                  {saving ? "Checking..." : "Next"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setError(null);
+                    setMode("view");
+                  }}
+                  disabled={saving}
+                >
+                  <ArrowLeft size={15} />
+                  Back
+                </button>
+              </div>
+            </form>
+          ) : passwordStep === "new" ? (
+            <form className="profile-form" onSubmit={(e) => void handleChangePassword(e)}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: "0.8rem",
+                  color: "#34d399",
+                  fontWeight: 600,
+                }}
+              >
+                <Check size={14} />
+                Step 2 of 2 — Old password verified. Enter your new password.
+              </div>
+
+              <label className="form-field">
+                <span>New Password (min 4 chars) *</span>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Enter your new password"
+                  required
+                  autoFocus
+                />
+              </label>
+
+              <label className="form-field">
+                <span>Confirm New Password *</span>
+                <input
+                  type="password"
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  placeholder="Re-enter your new password"
+                  required
+                />
+              </label>
+
+              {!(newPassword.length >= 4 && confirmNewPassword === newPassword) && (
+                <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                  {newPassword.length < 4
+                    ? "Enter a new password (at least 4 characters) and confirm it to show Change Password."
+                    : "Re-enter the matching new password above to show Change Password."}
+                </div>
+              )}
+
+              <div className="profile-actions-row">
+                {newPassword.length >= 4 && confirmNewPassword === newPassword && (
+                  <button type="submit" className="btn btn-primary" disabled={saving}>
+                    <KeyRound size={15} />
+                    {saving ? "Changing..." : "Change Password"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setError(null);
                     setNewPassword("");
                     setConfirmNewPassword("");
-                  }
-                }}
-                placeholder="Type your old password first"
-                required
-                autoFocus
-              />
-            </label>
-
-            <label className="form-field">
-              <span>New Password (min 4 chars) *</span>
-              <input
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder={
-                  oldPassword
-                    ? "Enter your new password"
-                    : "Enter old password above first..."
-                }
-                disabled={!oldPassword}
-                required
-              />
-            </label>
-
-            <label className="form-field">
-              <span>Confirm New Password *</span>
-              <input
-                type="password"
-                value={confirmNewPassword}
-                onChange={(e) => setConfirmNewPassword(e.target.value)}
-                placeholder={
-                  oldPassword
-                    ? "Re-enter your new password"
-                    : "Enter old password above first..."
-                }
-                disabled={!oldPassword}
-                required
-              />
-            </label>
-
-            {!oldPassword && (
-              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                Type your old password first to unlock the new password fields.
+                    setPasswordStep("old");
+                  }}
+                  disabled={saving}
+                >
+                  <ArrowLeft size={15} />
+                  Back
+                </button>
               </div>
-            )}
-
-            <div className="profile-actions-row">
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={saving || !oldPassword || newPassword.length < 4}
-              >
-                <KeyRound size={15} />
-                {saving ? "Updating..." : "Update Password"}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setError(null);
-                  setMode("view");
-                }}
-                disabled={saving}
-              >
-                <ArrowLeft size={15} />
-                Back
-              </button>
+            </form>
+          ) : (
+            <div className="profile-form">
+              <div className="recovery-banner" style={{ borderColor: "rgba(16, 185, 129, 0.4)" }}>
+                <div className="recovery-header" style={{ color: "#34d399" }}>
+                  <Check size={16} />
+                  Password changed successfully
+                </div>
+                <div style={{ fontSize: "0.84rem", color: "var(--text-secondary)" }}>
+                  Your account now uses your new password.
+                </div>
+              </div>
+              <div className="profile-actions-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setError(null);
+                    setMode("view");
+                  }}
+                >
+                  Back to Profile
+                </button>
+              </div>
             </div>
-          </form>
+          )
         ) : mode === "recover" ? (
           <form className="profile-form" onSubmit={(e) => void handleRecover(e)}>
             <label className="form-field">

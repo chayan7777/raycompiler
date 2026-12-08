@@ -854,6 +854,21 @@ def update_profile(
     return get_profile(profile_id, db_path)
 
 
+def verify_profile_password(
+    profile_id: str,
+    old_password: str,
+    db_path=settings.database_path,
+) -> Optional[bool]:
+    """Return True if old_password matches the user's stored password, False if mismatch, or None if missing."""
+    existing = _get_raw_profile(profile_id, db_path)
+    if existing is None:
+        return None
+    stored_hash = existing.get("passkey_hash", "")
+    if not stored_hash:
+        return True
+    return _verify_secret(old_password, stored_hash)
+
+
 def change_profile_password(
     profile_id: str,
     old_password: str,
@@ -861,11 +876,10 @@ def change_profile_password(
     db_path=settings.database_path,
 ) -> Optional[dict[str, Any]]:
     """Verify the user's old password before saving a new password."""
-    existing = _get_raw_profile(profile_id, db_path)
-    if existing is None:
+    verified = verify_profile_password(profile_id, old_password, db_path)
+    if verified is None:
         return None
-    stored_hash = existing.get("passkey_hash", "")
-    if stored_hash and not _verify_secret(old_password, stored_hash):
+    if not verified:
         raise PermissionError("Old password is incorrect.")
     with get_conn(db_path) as conn:
         conn.execute(

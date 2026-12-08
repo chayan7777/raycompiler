@@ -406,6 +406,15 @@ export async function updateProfile(
   });
 }
 
+export async function verifyProfilePassword(
+  oldPassword: string
+): Promise<{ verified: boolean }> {
+  return requestJson<{ verified: boolean }>("/api/profile/verify-password", {
+    method: "POST",
+    body: JSON.stringify({ old_password: oldPassword }),
+  });
+}
+
 export async function changeProfilePassword(payload: {
   old_password: string;
   new_password: string;

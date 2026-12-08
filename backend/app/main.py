@@ -71,6 +71,7 @@ from .database import (
     update_project,
     upsert_user_workspace_state,
     verify_admin_password,
+    verify_profile_password,
 )
 from .debugger import ai_debug_code, analyze_bugs
 from .languages import LANGUAGES, is_locally_available
@@ -222,6 +223,12 @@ class ProfileUpdate(BaseModel):
     avatar_image: Optional[str] = Field(default=None, max_length=2_500_000)
     new_passkey: Optional[str] = Field(default=None, min_length=4, max_length=100)
     current_passkey: Optional[str] = Field(default=None, max_length=100)
+
+
+class ProfilePasswordVerify(BaseModel):
+    """Payload to verify the signed-in user's old password before entering a new one."""
+
+    old_password: str = Field(..., min_length=1, max_length=100)
 
 
 class ProfilePasswordChange(BaseModel):
@@ -864,6 +871,21 @@ async def update_user_profile(profile_id: str, payload: ProfileUpdate, request: 
     if updated is None:
         raise HTTPException(status_code=404, detail="Profile not found")
     return {"active_profile": updated}
+
+
+@app.post("/api/profile/verify-password")
+async def verify_user_profile_password(
+    payload: ProfilePasswordVerify,
+    request: Request,
+) -> dict:
+    """Verify the active user's old password before advancing to the new-password step."""
+    active = _require_active_profile(request)
+    verified = verify_profile_password(active["id"], payload.old_password)
+    if verified is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    if not verified:
+        raise HTTPException(status_code=400, detail="Old password is incorrect.")
+    return {"verified": True}
 
 
 @app.post("/api/profile/change-password")

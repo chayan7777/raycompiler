@@ -82,6 +82,12 @@ class RayCompilerTests(unittest.TestCase):
                 lambda pid, **kw: database.update_profile(pid, db_path=self.test_db, **kw),
             ),
             patch(
+                "app.main.verify_profile_password",
+                lambda pid, old_pw: database.verify_profile_password(
+                    pid, old_pw, self.test_db
+                ),
+            ),
+            patch(
                 "app.main.change_profile_password",
                 lambda pid, old_pw, new_pw: database.change_profile_password(
                     pid, old_pw, new_pw, self.test_db
@@ -534,7 +540,20 @@ class RayCompilerTests(unittest.TestCase):
         )
         self.assertEqual(relogin.status_code, 200)
 
-        # Change password requires correct old password first
+        # Step 1 verify-password rejects wrong old password and accepts valid old password
+        verify_wrong = self.client.post(
+            "/api/profile/verify-password",
+            json={"old_password": "wrongold"},
+        )
+        self.assertEqual(verify_wrong.status_code, 400)
+        verify_ok = self.client.post(
+            "/api/profile/verify-password",
+            json={"old_password": "newpass99"},
+        )
+        self.assertEqual(verify_ok.status_code, 200)
+        self.assertTrue(verify_ok.json()["verified"])
+
+        # Step 2 change password requires correct old password first
         wrong_old = self.client.post(
             "/api/profile/change-password",
             json={"old_password": "wrongold", "new_password": "changed99"},

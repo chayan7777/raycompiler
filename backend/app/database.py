@@ -264,7 +264,7 @@ def init_db(db_path=settings.database_path) -> None:
 
 
 @contextmanager
-def get_conn(db_path=settings.database_path) -> Iterator[sqlite3.Connection]:
+def get_conn(db_path=settings.database_path, sync: bool = True) -> Iterator[sqlite3.Connection]:
     """Yield a SQLite connection with Row factory enabled."""
     target_path = Path(db_path)
     conn = sqlite3.connect(target_path, timeout=30.0)
@@ -274,7 +274,8 @@ def get_conn(db_path=settings.database_path) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
         if (
-            conn.total_changes > before_changes
+            sync
+            and conn.total_changes > before_changes
             and target_path.resolve() == settings.database_path.resolve()
         ):
             schedule_snapshot_sync(target_path)
@@ -944,9 +945,9 @@ def get_profile_by_session(
     clean = (token or "").strip()
     if not clean:
         return None
-    with get_conn(db_path) as conn:
+    with get_conn(db_path, sync=False) as conn:
         row = conn.execute(
-            "SELECT profile_id, expires_at FROM sessions WHERE token = ?",
+            "SELECT profile_id, expires_at, last_seen_at FROM sessions WHERE token = ?",
             (clean,),
         ).fetchone()
         if not row:
@@ -959,11 +960,20 @@ def get_profile_by_session(
                 return None
         except ValueError:
             return None
-        conn.execute(
-            "UPDATE sessions SET last_seen_at = ? WHERE token = ?",
-            (_utc_now(), clean),
-        )
-        conn.commit()
+        last_seen_raw = row["last_seen_at"] or ""
+        should_touch = True
+        if last_seen_raw:
+            try:
+                if (datetime.now(timezone.utc) - datetime.fromisoformat(last_seen_raw)).total_seconds() < 900:
+                    should_touch = False
+            except ValueError:
+                pass
+        if should_touch:
+            conn.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE token = ?",
+                (_utc_now(), clean),
+            )
+            conn.commit()
     return get_profile(row["profile_id"], db_path)
 
 

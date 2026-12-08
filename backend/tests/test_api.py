@@ -1992,6 +1992,11 @@ class RayCompilerTests(unittest.TestCase):
                 if self.status_code >= 400:
                     raise RuntimeError(f"HTTP {self.status_code}")
 
+        db_sync._b2_auth_cache.clear()
+        db_sync._b2_upload_url_cache.clear()
+        db_sync._last_b2_sha1_cache.clear()
+        b2_counts = {"auth": 0, "upload": 0}
+
         class FakeB2Client:
             def __enter__(self):
                 return self
@@ -2001,6 +2006,7 @@ class RayCompilerTests(unittest.TestCase):
 
             def get(self, url: str, **_kwargs):
                 if url.endswith("/b2_authorize_account"):
+                    b2_counts["auth"] += 1
                     return FakeB2Response(
                         200,
                         {
@@ -2036,6 +2042,7 @@ class RayCompilerTests(unittest.TestCase):
 
             def post(self, url: str, headers=None, content: bytes = b"", **_kwargs):
                 if url == "https://upload.b2.example/upload/1":
+                    b2_counts["upload"] += 1
                     assert headers is not None
                     expected_sha1 = hashlib.sha1(content).hexdigest()
                     assert headers["X-Bz-Content-Sha1"] == expected_sha1
@@ -2070,6 +2077,19 @@ class RayCompilerTests(unittest.TestCase):
             )
             self.assertTrue(ok)
             self.assertIn("ray_compiler_snapshot.db.zlib", b2_objects)
+
+            # Repeated sync without DB changes is deduplicated (0 extra auth or upload calls)
+            ok_dup = db_sync.sync_database_snapshot(
+                self.test_db,
+                database_url="",
+                b2_key_id="key-1",
+                b2_application_key="secret-1",
+                b2_bucket_name="raycompiler-data",
+                b2_object_name="ray_compiler_snapshot.db.zlib",
+            )
+            self.assertTrue(ok_dup)
+            self.assertEqual(b2_counts["auth"], 1)
+            self.assertEqual(b2_counts["upload"], 1)
 
             # Wipe local SQLite file completely and restore from Backblaze B2
             self.test_db.unlink()

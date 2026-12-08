@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import time
 from typing import Optional
 from urllib.parse import quote
 import zlib
@@ -28,12 +29,16 @@ logger = logging.getLogger("ray.db_sync")
 
 SQLITE_HEADER = b"SQLite format 3\x00"
 SNAPSHOT_ID = "primary"
+_B2_AUTH_TTL_SECONDS = 12 * 3600
 
 _lock = threading.Lock()
 _sync_in_progress = False
 _sync_dirty = False
 _restored_paths: set[Path] = set()
 _active_worker: Optional[threading.Thread] = None
+_b2_auth_cache: dict[tuple[str, str], tuple[str, str, str, str, float]] = {}
+_b2_upload_url_cache: dict[tuple[str, str], tuple[str, str]] = {}
+_last_b2_sha1_cache: dict[tuple[str, str, str, str], str] = {}
 
 
 def _pg_connect(database_url: str):
@@ -74,8 +79,16 @@ def _b2_authorize(
     key_id: str,
     app_key: str,
     bucket_name: str,
+    force_refresh: bool = False,
 ) -> tuple[str, str, str, str]:
-    """Authorize with Backblaze B2 and return (auth_token, api_url, download_url, bucket_id)."""
+    """Authorize with Backblaze B2 (cached) and return (auth_token, api_url, download_url, bucket_id)."""
+    cache_key = (key_id, bucket_name)
+    now_mono = time.monotonic()
+    if not force_refresh:
+        cached = _b2_auth_cache.get(cache_key)
+        if cached and (now_mono - cached[4]) < _B2_AUTH_TTL_SECONDS:
+            return cached[0], cached[1], cached[2], cached[3]
+
     auth_resp = client.get(
         "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
         auth=(key_id, app_key),
@@ -114,6 +127,7 @@ def _b2_authorize(
 
     if not (auth_token and api_url and download_url and bucket_id):
         raise RuntimeError(f"Could not resolve Backblaze B2 bucket '{bucket_name}'.")
+    _b2_auth_cache[cache_key] = (auth_token, api_url, download_url, bucket_id, now_mono)
     return auth_token, api_url, download_url, bucket_id
 
 
@@ -124,18 +138,22 @@ def _b2_download_snapshot(
     object_name: str,
 ) -> Optional[bytes]:
     with _b2_http_client() as client:
-        auth_token, _api_url, download_url, _bucket_id = _b2_authorize(
-            client, key_id, app_key, bucket_name
-        )
-        encoded_obj = quote(object_name, safe="/")
-        resp = client.get(
-            f"{download_url}/file/{quote(bucket_name, safe='')}/{encoded_obj}",
-            headers={"Authorization": auth_token},
-        )
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return bytes(resp.content)
+        for attempt in range(2):
+            auth_token, _api_url, download_url, _bucket_id = _b2_authorize(
+                client, key_id, app_key, bucket_name, force_refresh=(attempt > 0)
+            )
+            encoded_obj = quote(object_name, safe="/")
+            resp = client.get(
+                f"{download_url}/file/{quote(bucket_name, safe='')}/{encoded_obj}",
+                headers={"Authorization": auth_token},
+            )
+            if resp.status_code == 401 and attempt == 0:
+                continue
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return bytes(resp.content)
+    return None
 
 
 def _b2_upload_snapshot(
@@ -146,32 +164,48 @@ def _b2_upload_snapshot(
     object_name: str,
 ) -> bool:
     sha1_hex = hashlib.sha1(payload).hexdigest()
+    cache_key = (key_id, bucket_name)
     with _b2_http_client() as client:
-        auth_token, api_url, _download_url, bucket_id = _b2_authorize(
-            client, key_id, app_key, bucket_name
-        )
-        up_url_resp = client.get(
-            f"{api_url}/b2api/v3/b2_get_upload_url",
-            headers={"Authorization": auth_token},
-            params={"bucketId": bucket_id},
-        )
-        up_url_resp.raise_for_status()
-        up_info = up_url_resp.json()
-        upload_url = str(up_info["uploadUrl"])
-        upload_token = str(up_info["authorizationToken"])
+        for attempt in range(2):
+            force_refresh = attempt > 0
+            auth_token, api_url, _download_url, bucket_id = _b2_authorize(
+                client, key_id, app_key, bucket_name, force_refresh=force_refresh
+            )
+            cached_up = None if force_refresh else _b2_upload_url_cache.get(cache_key)
+            if not cached_up:
+                up_url_resp = client.get(
+                    f"{api_url}/b2api/v3/b2_get_upload_url",
+                    headers={"Authorization": auth_token},
+                    params={"bucketId": bucket_id},
+                )
+                if up_url_resp.status_code == 401 and attempt == 0:
+                    _b2_auth_cache.pop(cache_key, None)
+                    _b2_upload_url_cache.pop(cache_key, None)
+                    continue
+                up_url_resp.raise_for_status()
+                up_info = up_url_resp.json()
+                upload_url = str(up_info["uploadUrl"])
+                upload_token = str(up_info["authorizationToken"])
+                _b2_upload_url_cache[cache_key] = (upload_url, upload_token)
+            else:
+                upload_url, upload_token = cached_up
 
-        up_resp = client.post(
-            upload_url,
-            headers={
-                "Authorization": upload_token,
-                "X-Bz-File-Name": quote(object_name, safe="/"),
-                "Content-Type": "application/octet-stream",
-                "X-Bz-Content-Sha1": sha1_hex,
-            },
-            content=payload,
-        )
-        up_resp.raise_for_status()
-        return True
+            up_resp = client.post(
+                upload_url,
+                headers={
+                    "Authorization": upload_token,
+                    "X-Bz-File-Name": quote(object_name, safe="/"),
+                    "Content-Type": "application/octet-stream",
+                    "X-Bz-Content-Sha1": sha1_hex,
+                },
+                content=payload,
+            )
+            if up_resp.status_code in {401, 503} and attempt == 0:
+                _b2_upload_url_cache.pop(cache_key, None)
+                continue
+            up_resp.raise_for_status()
+            return True
+    return False
 
 
 def _export_sqlite_snapshot_bytes(db_path: Path) -> bytes:
@@ -328,11 +362,17 @@ def sync_database_snapshot(
 
     synced_any = False
     if has_b2:
-        try:
-            if _b2_upload_snapshot(compressed, key_id, app_key, bucket, obj_name):
-                synced_any = True
-        except Exception as exc:
-            logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
+        b2_hash_key = (str(db_path.resolve()), key_id, bucket, obj_name)
+        payload_sha1 = hashlib.sha1(compressed).hexdigest()
+        if _last_b2_sha1_cache.get(b2_hash_key) == payload_sha1:
+            synced_any = True
+        else:
+            try:
+                if _b2_upload_snapshot(compressed, key_id, app_key, bucket, obj_name):
+                    _last_b2_sha1_cache[b2_hash_key] = payload_sha1
+                    synced_any = True
+            except Exception as exc:
+                logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
 
     if url:
         now = datetime.now(timezone.utc).isoformat()
@@ -370,6 +410,7 @@ def _run_sync_loop(db_path: Path) -> None:
     global _sync_in_progress, _sync_dirty, _active_worker
     try:
         while True:
+            time.sleep(2.0)
             with _lock:
                 _sync_dirty = False
             sync_database_snapshot(db_path)

@@ -1143,9 +1143,10 @@ class RayCompilerTests(unittest.TestCase):
                 )
                 if has_ts_extended
                 else (
-                    "enum Mode { Fast = 'FAST' }\n"
+                    "type Mode = 'FAST';\n"
+                    "const mode: Mode = 'FAST';\n"
                     "const payload: { ok: boolean } = { ok: true };\n"
-                    "console.log('TS_OK', Mode.Fast, payload.ok);\n"
+                    "console.log('TS_OK', mode, payload.ok);\n"
                 )
             ),
             "bash": "echo 'BASH_OK'\n",

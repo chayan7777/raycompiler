@@ -30,6 +30,8 @@ logger = logging.getLogger("ray.db_sync")
 SQLITE_HEADER = b"SQLite format 3\x00"
 SNAPSHOT_ID = "primary"
 _B2_AUTH_TTL_SECONDS = 12 * 3600
+_B2_BACKGROUND_INTERVAL_SECONDS = 30.0
+_B2_CAP_COOLDOWN_SECONDS = 3600.0
 
 _lock = threading.Lock()
 _sync_in_progress = False
@@ -39,6 +41,8 @@ _active_worker: Optional[threading.Thread] = None
 _b2_auth_cache: dict[tuple[str, str], tuple[str, str, str, str, float]] = {}
 _b2_upload_url_cache: dict[tuple[str, str], tuple[str, str]] = {}
 _last_b2_sha1_cache: dict[tuple[str, str, str, str], str] = {}
+_last_b2_sync_monotonic: dict[tuple[str, str, str, str], float] = {}
+_b2_cooldown_until: float = 0.0
 
 
 def _pg_connect(database_url: str):
@@ -347,8 +351,10 @@ def sync_database_snapshot(
     b2_application_key: Optional[str] = None,
     b2_bucket_name: Optional[str] = None,
     b2_object_name: Optional[str] = None,
+    respect_b2_interval: bool = False,
 ) -> bool:
     """Upload a consistent compressed SQLite snapshot to Backblaze B2 and/or PostgreSQL."""
+    global _b2_cooldown_until
     url = (database_url if database_url is not None else settings.database_url).strip()
     key_id, app_key, bucket, obj_name = _b2_settings(
         b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
@@ -363,15 +369,28 @@ def sync_database_snapshot(
 
     synced_any = False
     if has_b2:
+        now_mono = time.monotonic()
         b2_hash_key = (str(db_path.resolve()), key_id, bucket, obj_name)
         payload_sha1 = hashlib.sha1(compressed).hexdigest()
+        last_sync_at = _last_b2_sync_monotonic.get(b2_hash_key, 0.0)
+        in_cooldown = respect_b2_interval and now_mono < _b2_cooldown_until
+        too_soon = (
+            respect_b2_interval
+            and last_sync_at > 0.0
+            and (now_mono - last_sync_at) < _B2_BACKGROUND_INTERVAL_SECONDS
+        )
         if _last_b2_sha1_cache.get(b2_hash_key) == payload_sha1:
             synced_any = True
-        else:
+        elif not in_cooldown and not too_soon:
             try:
                 if _b2_upload_snapshot(compressed, key_id, app_key, bucket, obj_name):
                     _last_b2_sha1_cache[b2_hash_key] = payload_sha1
+                    _last_b2_sync_monotonic[b2_hash_key] = time.monotonic()
                     synced_any = True
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 403:
+                    _b2_cooldown_until = time.monotonic() + _B2_CAP_COOLDOWN_SECONDS
+                logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
             except Exception as exc:
                 logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
 
@@ -414,7 +433,7 @@ def _run_sync_loop(db_path: Path) -> None:
             time.sleep(2.0)
             with _lock:
                 _sync_dirty = False
-            sync_database_snapshot(db_path)
+            sync_database_snapshot(db_path, respect_b2_interval=True)
             with _lock:
                 if not _sync_dirty:
                     _sync_in_progress = False

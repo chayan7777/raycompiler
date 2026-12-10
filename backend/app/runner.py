@@ -218,8 +218,13 @@ def _build_exec_env(
         )
     if language == "go":
         GO_LIBS_DIR.mkdir(parents=True, exist_ok=True)
+        go_cache = GO_LIBS_DIR / "cache"
+        go_cache.mkdir(parents=True, exist_ok=True)
         env["GOPATH"] = str(GO_LIBS_DIR)
         env["GOMODCACHE"] = str(GO_LIBS_DIR / "pkg" / "mod")
+        env["GOCACHE"] = str(go_cache)
+        env["GOTOOLCHAIN"] = "local"
+        env["GOMAXPROCS"] = "1"
         if (RUNTIMES_DIR / "go").exists():
             env["GOROOT"] = str(RUNTIMES_DIR / "go")
     if language == "java" and (RUNTIMES_DIR / "jdk" / "Contents" / "Home").exists():

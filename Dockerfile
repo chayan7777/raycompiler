@@ -74,7 +74,10 @@ RUN GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby 
       gem install --no-document --install-dir /app/backend/.user_libs/ruby nokogiri || true)
 
 # Pre-load curated Java (Maven JARs), C++ & C (headers), Go (modules), and PHP (Composer) libraries
-RUN cd /app/backend && python -c "import asyncio; from app.packages import install_all_packages; res=[(l, *asyncio.run(install_all_packages(l))) for l in ('java','cpp','c','go','php')]; print(res); assert all(ok for _, ok, _ in res), res"
+RUN cd /app/backend && python -c "import asyncio; from app.packages import install_all_packages; res=[(l, *asyncio.run(install_all_packages(l))) for l in ('java','cpp','c','go','php')]; print(res); assert all(ok for _, ok, _ in res), res" \
+    && cd /app/backend/.user_libs/go/workspace \
+    && GOCACHE=/app/backend/.user_libs/go/cache GOPATH=/app/backend/.user_libs/go GOMODCACHE=/app/backend/.user_libs/go/pkg/mod GOTOOLCHAIN=local GOMAXPROCS=1 \
+      go build std github.com/google/uuid/... github.com/stretchr/testify/assert gopkg.in/yaml.v3/... github.com/fatih/color/... github.com/samber/lo/... github.com/shopspring/decimal/... golang.org/x/text/cases
 
 EXPOSE 8000
 

@@ -1629,9 +1629,14 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
         go_mod.write_text("module ray_user_code\n\ngo 1.21\n", encoding="utf-8")
 
     targets = [GO_ALIASES.get(tok.lower(), tok) for tok in tokens]
+    go_cache = GO_LIBS_DIR / "cache"
+    go_cache.mkdir(parents=True, exist_ok=True)
     go_env = env.copy()
     go_env["GOPATH"] = str(GO_LIBS_DIR)
     go_env["GOMODCACHE"] = str(GO_LIBS_DIR / "pkg" / "mod")
+    go_env["GOCACHE"] = str(go_cache)
+    go_env["GOTOOLCHAIN"] = "local"
+    go_env["GOMAXPROCS"] = "1"
     go_env["GO111MODULE"] = "on"
     try:
         proc = subprocess.run(
@@ -1646,6 +1651,16 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
         return False, f"Timed out while downloading Go modules '{', '.join(targets)}'."
     if proc.returncode != 0:
         return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(targets))
+    # Pre-warm Go build cache for downloaded modules so `go run` completes sub-second
+    warm_pkgs = ["fmt", "strings", "sort", "math", "encoding/json"] + [f"{t}/..." for t in targets]
+    subprocess.run(
+        [go_bin, "build", *warm_pkgs],
+        cwd=GO_WORKSPACE_DIR,
+        env=go_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     return True, f"Loaded '{', '.join(targets)}' successfully."
 
 

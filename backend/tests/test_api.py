@@ -1994,7 +1994,9 @@ class RayCompilerTests(unittest.TestCase):
                 )
                 self.assertIn(f"auto_prepend_file={php_dir / 'vendor' / 'autoload.php'}", p_run)
 
-                runner_mod._prepare_workdir_links("go", workdir)
+                runner_mod._prepare_workdir_links("go", workdir, 'import "fmt"')
+                self.assertFalse((workdir / "go.mod").exists())
+                runner_mod._prepare_workdir_links("go", workdir, 'import "github.com/google/uuid"')
                 self.assertTrue((workdir / "go.mod").is_file())
                 runner_mod._prepare_workdir_links("php", workdir)
                 self.assertTrue((workdir / "vendor").exists())

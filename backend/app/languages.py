@@ -55,7 +55,7 @@ LANGUAGES: dict[str, LanguageSpec] = {
         filename="main.cpp",
         extension=".cpp",
         version_hint="C++20 (g++)",
-        compile_cmd=["g++", "-std=c++20", "-O2", "-pthread", "{file}", "-o", "{out}"],
+        compile_cmd=["g++", "-std=c++20", "-O0", "-pthread", "{file}", "-o", "{out}"],
         run_cmd=["{out}"],
         required_bins=["g++"],
         starter_code=(
@@ -179,8 +179,8 @@ LANGUAGES: dict[str, LanguageSpec] = {
         filename="main.go",
         extension=".go",
         version_hint="Go",
-        compile_cmd=None,
-        run_cmd=["go", "run", "{file}"],
+        compile_cmd=["go", "build", "-ldflags=-s -w", "-o", "{out}", "{file}"],
+        run_cmd=["{out}"],
         required_bins=["go"],
         starter_code=(
             "// Ray Compiler — Go\n"

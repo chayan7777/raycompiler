@@ -1637,6 +1637,7 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
     go_env["GOCACHE"] = str(go_cache)
     go_env["GOTOOLCHAIN"] = "local"
     go_env["GOMAXPROCS"] = "1"
+    go_env["CGO_ENABLED"] = "0"
     go_env["GO111MODULE"] = "on"
     try:
         proc = subprocess.run(

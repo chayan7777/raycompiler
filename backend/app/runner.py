@@ -137,7 +137,15 @@ def _resolve_commands(
             java_cp_entries.append(f"{JAVA_LIBS_DIR}/*")
         java_cp = os.pathsep.join(java_cp_entries)
         if compile_cmd:
-            compile_cmd = [compile_cmd[0], "-cp", java_cp, *compile_cmd[1:]]
+            compile_cmd = [
+                compile_cmd[0],
+                "-J-Xmx192m",
+                "-J-XX:ActiveProcessorCount=1",
+                "-J-XX:TieredStopAtLevel=1",
+                "-cp",
+                java_cp,
+                *compile_cmd[1:],
+            ]
 
     run_cmd = _expand(spec.run_cmd)
     if spec.id == "python":
@@ -146,7 +154,15 @@ def _resolve_commands(
         java_cp_entries = [str(workdir)]
         if JAVA_LIBS_DIR.exists() and any(JAVA_LIBS_DIR.glob("*.jar")):
             java_cp_entries.append(f"{JAVA_LIBS_DIR}/*")
-        run_cmd = [run_cmd[0], "-cp", os.pathsep.join(java_cp_entries), classname]
+        run_cmd = [
+            run_cmd[0],
+            "-Xmx192m",
+            "-XX:ActiveProcessorCount=1",
+            "-XX:TieredStopAtLevel=1",
+            "-cp",
+            os.pathsep.join(java_cp_entries),
+            classname,
+        ]
     elif spec.id == "php":
         autoload = PHP_LIBS_DIR / "vendor" / "autoload.php"
         if autoload.exists():
@@ -225,6 +241,7 @@ def _build_exec_env(
         env["GOCACHE"] = str(go_cache)
         env["GOTOOLCHAIN"] = "local"
         env["GOMAXPROCS"] = "1"
+        env["CGO_ENABLED"] = "0"
         if (RUNTIMES_DIR / "go").exists():
             env["GOROOT"] = str(RUNTIMES_DIR / "go")
     if language == "java" and (RUNTIMES_DIR / "jdk" / "Contents" / "Home").exists():
@@ -253,7 +270,7 @@ def _collect_output_images(images_dir: Path) -> list[str]:
     return urls
 
 
-def _prepare_workdir_links(language: str, workdir: Path) -> None:
+def _prepare_workdir_links(language: str, workdir: Path, code: str = "") -> None:
     """Link or copy isolated language dependency manifests into temporary execution workdir."""
     if language in {"javascript", "typescript"}:
         node_modules = NODE_LIBS_DIR / "node_modules"
@@ -261,8 +278,9 @@ def _prepare_workdir_links(language: str, workdir: Path) -> None:
             with suppress(OSError):
                 (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
     elif language == "go":
+        needs_third_party = bool(re.search(r'"[A-Za-z0-9.-]+\.[A-Za-z]{2,}/', code))
         go_mod = GO_WORKSPACE_DIR / "go.mod"
-        if go_mod.exists():
+        if needs_third_party and go_mod.exists():
             with suppress(OSError):
                 shutil.copy2(go_mod, workdir / "go.mod")
             go_sum = GO_WORKSPACE_DIR / "go.sum"
@@ -274,6 +292,38 @@ def _prepare_workdir_links(language: str, workdir: Path) -> None:
         if vendor_dir.exists():
             with suppress(OSError):
                 (workdir / "vendor").symlink_to(vendor_dir, target_is_directory=True)
+
+
+def _run_subprocess_in_group(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    stdin_data: Optional[str],
+    timeout_seconds: int,
+) -> tuple[int, str, str, bool]:
+    """Run subprocess in its own process group so timeouts reap child compilers cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(input=stdin_data, timeout=timeout_seconds)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc)
+        partial_out = exc.stdout if isinstance(exc.stdout, str) else ""
+        partial_err = exc.stderr if isinstance(exc.stderr, str) else ""
+        with suppress(Exception):
+            rem_out, rem_err = proc.communicate(timeout=2)
+            partial_out = partial_out or rem_out or ""
+            partial_err = partial_err or rem_err or ""
+        return 1, partial_out, partial_err, True
 
 
 def execute_local(
@@ -337,7 +387,7 @@ def execute_local(
             theme=theme,
         )
 
-        _prepare_workdir_links(language, workdir)
+        _prepare_workdir_links(language, workdir, code)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH")
@@ -345,16 +395,14 @@ def execute_local(
         src_path.write_text(code, encoding="utf-8")
 
         if compile_cmd:
-            try:
-                comp = subprocess.run(
-                    compile_cmd,
-                    cwd=workdir,
-                    env=exec_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=cfg.execution_timeout_seconds,
-                )
-            except subprocess.TimeoutExpired:
+            comp_rc, comp_out, comp_err, comp_timed_out = _run_subprocess_in_group(
+                compile_cmd,
+                workdir,
+                exec_env,
+                None,
+                cfg.execution_timeout_seconds,
+            )
+            if comp_timed_out:
                 elapsed = int((time.perf_counter() - started) * 1000)
                 return ExecutionResult(
                     status="timeout",
@@ -365,37 +413,33 @@ def execute_local(
                     duration_ms=elapsed,
                 )
 
-            if comp.returncode != 0:
+            if comp_rc != 0:
                 elapsed = int((time.perf_counter() - started) * 1000)
-                compile_msg = _truncate((comp.stderr or comp.stdout).strip(), cfg.max_output_chars)
+                compile_msg = _truncate((comp_err or comp_out).strip(), cfg.max_output_chars)
                 missing_lib, missing_pkg = detect_missing_library(language, "", compile_msg)
                 return ExecutionResult(
                     status="compile_error",
                     stdout="",
                     stderr="",
                     compile_output=compile_msg,
-                    exit_code=comp.returncode,
+                    exit_code=comp_rc,
                     duration_ms=elapsed,
                     missing_library=missing_lib,
                     missing_package=missing_pkg,
                 )
 
-        try:
-            proc = subprocess.run(
-                run_cmd,
-                cwd=workdir,
-                env=exec_env,
-                input=stdin,
-                capture_output=True,
-                text=True,
-                timeout=cfg.execution_timeout_seconds,
-            )
-        except subprocess.TimeoutExpired as exc:
+        run_rc, run_out, run_err, run_timed_out = _run_subprocess_in_group(
+            run_cmd,
+            workdir,
+            exec_env,
+            stdin,
+            cfg.execution_timeout_seconds,
+        )
+        if run_timed_out:
             elapsed = int((time.perf_counter() - started) * 1000)
-            partial_out = exc.stdout if isinstance(exc.stdout, str) else ""
             return ExecutionResult(
                 status="timeout",
-                stdout=_truncate(partial_out, cfg.max_output_chars),
+                stdout=_truncate(run_out, cfg.max_output_chars),
                 stderr=f"Execution timed out after {cfg.execution_timeout_seconds}s.",
                 compile_output="",
                 exit_code=None,
@@ -403,19 +447,19 @@ def execute_local(
             )
 
         elapsed = int((time.perf_counter() - started) * 1000)
-        stdout = _truncate(proc.stdout, cfg.max_output_chars)
-        stderr = _truncate(proc.stderr, cfg.max_output_chars)
+        stdout = _truncate(run_out, cfg.max_output_chars)
+        stderr = _truncate(run_err, cfg.max_output_chars)
         images = _collect_output_images(images_dir) if language == "python" else []
-        status = "success" if proc.returncode == 0 else "runtime_error"
+        status = "success" if run_rc == 0 else "runtime_error"
         missing_lib, missing_pkg = (
-            detect_missing_library(language, stderr, "") if proc.returncode != 0 else (None, None)
+            detect_missing_library(language, stderr, "") if run_rc != 0 else (None, None)
         )
         return ExecutionResult(
             status=status,
             stdout=stdout,
             stderr=stderr,
             compile_output="",
-            exit_code=proc.returncode,
+            exit_code=run_rc,
             duration_ms=elapsed,
             missing_library=missing_lib,
             missing_package=missing_pkg,
@@ -629,7 +673,7 @@ async def execute_interactive_ws(
             images_dir if language == "python" else None,
             theme=theme,
         )
-        _prepare_workdir_links(language, workdir)
+        _prepare_workdir_links(language, workdir, code)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH")

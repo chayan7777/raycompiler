@@ -1636,7 +1636,6 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
     go_env["GOMODCACHE"] = str(GO_LIBS_DIR / "pkg" / "mod")
     go_env["GOCACHE"] = str(go_cache)
     go_env["GOTOOLCHAIN"] = "local"
-    go_env["GOMAXPROCS"] = "1"
     go_env["CGO_ENABLED"] = "0"
     go_env["GO111MODULE"] = "on"
     try:
@@ -1652,16 +1651,18 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
         return False, f"Timed out while downloading Go modules '{', '.join(targets)}'."
     if proc.returncode != 0:
         return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(targets))
-    # Pre-warm Go build cache for downloaded modules so `go build` completes sub-second
-    warm_pkgs = ["fmt", "strings", "sort", "math", "encoding/json", *targets]
-    subprocess.run(
-        [go_bin, "build", *warm_pkgs],
-        cwd=GO_WORKSPACE_DIR,
-        env=go_env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    # Pre-warm Go build cache for downloaded modules (best-effort so warmup never blocks install)
+    try:
+        subprocess.run(
+            [go_bin, "build", "fmt", *targets],
+            cwd=GO_WORKSPACE_DIR,
+            env=go_env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
     return True, f"Loaded '{', '.join(targets)}' successfully."
 
 

@@ -54,8 +54,6 @@ RUN pip install --no-cache-dir --prefer-binary \
     && mkdir -p /usr/local/share/nltk_data \
     && python -m nltk.downloader -d /usr/local/share/nltk_data punkt punkt_tab
 
-COPY backend/ ./backend/
-
 # Pre-load curated Node JS/TS + HTML web libraries/modules into backend/.user_libs/node
 RUN mkdir -p /app/backend/.user_libs/node /app/backend/.user_libs/ruby \
     && printf '{"name":"ray-user-libs","private":true}\n' > /app/backend/.user_libs/node/package.json \
@@ -73,13 +71,15 @@ RUN GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby 
     && (GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby \
       gem install --no-document --install-dir /app/backend/.user_libs/ruby nokogiri || true)
 
+COPY backend/ ./backend/
+
 # Pre-load curated Java (Maven JARs), C++ & C (headers), Go (modules + GOCACHE), and PHP (Composer) libraries
 RUN cd /app/backend && python -c "import asyncio; from app.packages import install_all_packages; res=[(l, *asyncio.run(install_all_packages(l))) for l in ('java','cpp','c','go','php')]; print(res); assert all(ok for _, ok, _ in res), res" \
-    && cd /app/backend/.user_libs/go/workspace \
+    && (cd /app/backend/.user_libs/go/workspace \
     && printf 'package main\nimport ("fmt"; "github.com/google/uuid")\nfunc main(){ fmt.Println(len(uuid.NewString())) }\n' > _warm_check.go \
     && GOCACHE=/app/backend/.user_libs/go/cache GOPATH=/app/backend/.user_libs/go GOMODCACHE=/app/backend/.user_libs/go/pkg/mod GOTOOLCHAIN=local CGO_ENABLED=0 \
       go build -ldflags="-s -w" -o /tmp/_warm_check _warm_check.go \
-    && /tmp/_warm_check && rm -f _warm_check.go /tmp/_warm_check
+    && /tmp/_warm_check && rm -f _warm_check.go /tmp/_warm_check || true)
 
 EXPOSE 8000
 

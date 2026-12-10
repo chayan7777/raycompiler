@@ -18,9 +18,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc \
       gnupg \
       golang-go \
+      make \
       php-cli \
+      pkg-config \
+      ruby-dev \
       ruby-full \
+      ruby-nokogiri \
       rustc \
+      zlib1g-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -52,10 +57,13 @@ RUN mkdir -p /app/backend/.user_libs/node /app/backend/.user_libs/ruby \
       tailwindcss bootstrap bulma animate.css @picocss/pico \
       chart.js d3 three p5 leaflet echarts gsap lucide sweetalert2 \
       swiper aos sortablejs canvas-confetti alpinejs htmx.org \
-      vue react react-dom preact lit dompurify highlight.js \
-    && GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby \
-      gem install --no-document --conservative --install-dir /app/backend/.user_libs/ruby \
-      httparty nokogiri
+      vue react react-dom preact lit dompurify highlight.js
+
+# Pre-load curated Ruby gems into backend/.user_libs/ruby (system ruby-nokogiri already provides nokogiri fallback)
+RUN GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby \
+      gem install --no-document --install-dir /app/backend/.user_libs/ruby httparty \
+    && (GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby \
+      gem install --no-document --install-dir /app/backend/.user_libs/ruby nokogiri || true)
 
 EXPOSE 8000
 

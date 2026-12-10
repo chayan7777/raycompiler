@@ -205,7 +205,7 @@ textarea {
   width: 40px;
   height: 40px;
   border-radius: 10px;
-  background: #000000;
+  background: transparent;
   overflow: hidden;
   display: grid;
   place-items: center;

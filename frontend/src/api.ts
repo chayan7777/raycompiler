@@ -22,7 +22,7 @@ import type {
   UserSearchResult,
 } from "./types";
 
-const API_BASE = (
+export const API_BASE = (
   (import.meta.env.VITE_API_BASE as string | undefined) || ""
 )
   .trim()
@@ -558,6 +558,13 @@ export async function installPackage(
   return requestJson<PackagesResponse>("/api/packages/install", {
     method: "POST",
     body: JSON.stringify({ language, package: pkg }),
+  });
+}
+
+export async function installAllPackages(language: string): Promise<PackagesResponse> {
+  return requestJson<PackagesResponse>("/api/packages/install-all", {
+    method: "POST",
+    body: JSON.stringify({ language }),
   });
 }
 

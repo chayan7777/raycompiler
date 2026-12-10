@@ -76,7 +76,7 @@ from .database import (
 from .debugger import ai_debug_code, analyze_bugs
 from .languages import LANGUAGES, is_locally_available
 from .mailer import send_password_email
-from .packages import install_package, list_packages, resolve_html_vendor_file
+from .packages import install_all_packages, install_package, list_packages, resolve_html_vendor_file
 from .runner import execute_code, execute_interactive_ws
 
 
@@ -132,6 +132,12 @@ class PackageInstallRequest(BaseModel):
 
     language: str = Field(..., min_length=1, max_length=32)
     package: str = Field(..., min_length=1, max_length=100)
+
+
+class PackageInstallAllRequest(BaseModel):
+    """Payload to load all unloaded catalog libraries for a language."""
+
+    language: str = Field(..., min_length=1, max_length=32)
 
 
 class DebugRequest(BaseModel):
@@ -521,6 +527,21 @@ async def load_package(payload: PackageInstallRequest) -> dict:
     return {
         "installed": True,
         "package": payload.package.strip(),
+        "message": message,
+        **list_packages(payload.language),
+    }
+
+
+@app.post("/api/packages/install-all")
+async def load_all_packages(payload: PackageInstallAllRequest) -> dict:
+    """Download and load every catalog library/module for a language."""
+    if payload.language not in LANGUAGES:
+        raise HTTPException(status_code=400, detail=f"Unsupported language: {payload.language}")
+    ok, message = await install_all_packages(payload.language)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {
+        "installed": True,
         "message": message,
         **list_packages(payload.language),
     }

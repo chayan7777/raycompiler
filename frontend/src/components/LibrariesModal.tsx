@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, Code2, Download, Loader2, Package, Search, X } from "lucide-react";
-import { installPackage } from "../api";
+import { installAllPackages, installPackage } from "../api";
 import { getTechStyle } from "../techColors";
 import type { LanguageSpec, LibraryPackage, PackagesResponse } from "../types";
 import { LanguageLogo } from "./LanguageLogo";
@@ -25,10 +25,15 @@ export function LibrariesModal({
   const [search, setSearch] = useState("");
   const [customPackage, setCustomPackage] = useState("");
   const [installingPkg, setInstallingPkg] = useState<string | null>(null);
+  const [loadingAll, setLoadingAll] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const packages = packagesState?.packages ?? [];
   const supportsInstall = packagesState?.supports_install ?? false;
+  const unloadedCount = useMemo(
+    () => packages.filter((pkg) => !pkg.builtin && !pkg.installed).length,
+    [packages]
+  );
   const style = getTechStyle(language.id);
 
   const filtered = useMemo(() => {
@@ -47,7 +52,7 @@ export function LibrariesModal({
 
   const handleInstall = async (pkgName: string) => {
     const clean = pkgName.trim();
-    if (!clean || installingPkg) return;
+    if (!clean || installingPkg || loadingAll) return;
     setInstallingPkg(clean);
     setStatusMessage(null);
     try {
@@ -65,6 +70,27 @@ export function LibrariesModal({
       });
     } finally {
       setInstallingPkg(null);
+    }
+  };
+
+  const handleLoadAll = async () => {
+    if (!supportsInstall || loadingAll || installingPkg) return;
+    setLoadingAll(true);
+    setStatusMessage(null);
+    try {
+      const updated = await installAllPackages(language.id);
+      onPackagesUpdated(updated);
+      setStatusMessage({
+        ok: true,
+        text: updated.message ?? `Loaded all ${language.name} libraries and modules.`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        ok: false,
+        text: err instanceof Error ? err.message : `Could not load all ${language.name} libraries.`,
+      });
+    } finally {
+      setLoadingAll(false);
     }
   };
 
@@ -146,7 +172,7 @@ export function LibrariesModal({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={!customPackage.trim() || installingPkg !== null}
+                disabled={!customPackage.trim() || installingPkg !== null || loadingAll}
               >
                 {installingPkg === customPackage.trim() ? (
                   <Loader2 size={14} className="spin" />
@@ -155,6 +181,22 @@ export function LibrariesModal({
                 )}
                 Load Library
               </button>
+              {unloadedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={loadingAll || installingPkg !== null}
+                  onClick={() => void handleLoadAll()}
+                  title={`Download & load all ${unloadedCount} remaining ${language.name} libraries`}
+                >
+                  {loadingAll ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <Download size={14} />
+                  )}
+                  {loadingAll ? "Loading All..." : `Load All (${unloadedCount})`}
+                </button>
+              )}
             </form>
           )}
         </div>
@@ -204,7 +246,7 @@ export function LibrariesModal({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={installingPkg !== null}
+                      disabled={installingPkg !== null || loadingAll}
                       onClick={() => void handleInstall(pkg.package)}
                     >
                       {isBusy ? <Loader2 size={14} className="spin" /> : <Download size={14} />}

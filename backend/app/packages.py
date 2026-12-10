@@ -898,7 +898,7 @@ def install_package_local(language: str, package: str) -> tuple[bool, str]:
             *tokens,
         ]
         try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=35)
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
             return (
                 False,
@@ -944,3 +944,46 @@ async def install_package(
                 return False, "Package installer service is unavailable."
 
     return await asyncio.to_thread(install_package_local, language, clean_pkg)
+
+
+async def install_all_packages(
+    language: str,
+    cfg: Settings = settings,
+) -> tuple[bool, str]:
+    """Install all unloaded catalog libraries/modules for a supported language."""
+    current = list_packages(language)
+    if not current.get("supports_install"):
+        return False, f"On-demand package downloads are not supported for {language}."
+
+    missing = [
+        item["package"]
+        for item in current.get("packages", [])
+        if not item.get("builtin") and not item.get("installed")
+    ]
+    if not missing:
+        return True, f"All {language} catalog libraries are already loaded."
+
+    if language in {"javascript", "typescript", "html", "ruby", "python"}:
+        # Install in batches of 15 so long pip/npm lists resolve cleanly
+        batch_size = 15
+        failed: list[str] = []
+        for idx in range(0, len(missing), batch_size):
+            batch = missing[idx : idx + batch_size]
+            ok, msg = await install_package(language, " ".join(batch), cfg)
+            if not ok:
+                # Fallback individually inside failed batch so one bad pkg doesn't block others
+                for single in batch:
+                    s_ok, _s_msg = await install_package(language, single, cfg)
+                    if not s_ok:
+                        failed.append(single)
+        if failed and len(failed) == len(missing):
+            return False, msg
+        loaded_count = len(missing) - len(failed)
+        if failed:
+            return True, (
+                f"Loaded {loaded_count} {language} libraries "
+                f"({len(failed)} skipped: {', '.join(failed[:5])})."
+            )
+        return True, f"Loaded all {loaded_count} {language} libraries and modules successfully."
+
+    return False, f"Bulk package installation is not supported for {language}."

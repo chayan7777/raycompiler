@@ -37,6 +37,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  API_BASE,
   analyzeCodeBugs,
   createProject,
   debugCodeWithAi,
@@ -86,7 +87,8 @@ interface EditorWorkspaceProps {
 }
 
 function buildHtmlPreviewSrcDoc(rawHtml: string): string {
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const origin =
+    API_BASE || (typeof window !== "undefined" ? window.location.origin : "");
   const baseTag = origin ? `<base href="${origin}/">` : "";
   const bridgeScript =
     "<script>(function(){var send=function(lvl,args){try{var txt=[].slice.call(args).map(function(a){return typeof a===\"object\"?JSON.stringify(a):String(a);}).join(\" \");window.parent.postMessage({type:\"ray-html-console\",text:(lvl!==\"log\"?\"[\"+lvl+\"] \":\"\")+txt},\"*\");}catch(e){}};[\"log\",\"info\",\"warn\",\"error\"].forEach(function(k){var orig=console[k];console[k]=function(){send(k,arguments);orig&&orig.apply(console,arguments);};});window.addEventListener(\"error\",function(ev){send(\"error\",[ev.message]);});})();</script>";
@@ -2327,15 +2329,18 @@ export function EditorWorkspace({
           onInsertSnippet={
             currentSpec.id === "html" && !isReadOnly
               ? (snippet) => {
+                  const resolvedSnippet = API_BASE
+                    ? snippet.replace(/\/api\/html\/vendor\//g, `${API_BASE}/api/html/vendor/`)
+                    : snippet;
                   setCode((prev) => {
-                    if (prev.includes(snippet.trim())) return prev;
+                    if (prev.includes(resolvedSnippet.trim())) return prev;
                     if (/<\/head>/i.test(prev)) {
-                      return prev.replace(/<\/head>/i, (m) => `  ${snippet}\n${m}`);
+                      return prev.replace(/<\/head>/i, (m) => `  ${resolvedSnippet}\n${m}`);
                     }
                     if (/<head\b[^>]*>/i.test(prev)) {
-                      return prev.replace(/<head\b[^>]*>/i, (m) => `${m}\n  ${snippet}`);
+                      return prev.replace(/<head\b[^>]*>/i, (m) => `${m}\n  ${resolvedSnippet}`);
                     }
-                    return `${snippet}\n${prev}`;
+                    return `${resolvedSnippet}\n${prev}`;
                   });
                 }
               : undefined

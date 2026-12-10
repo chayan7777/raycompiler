@@ -1894,6 +1894,23 @@ class RayCompilerTests(unittest.TestCase):
             self.assertEqual(inst_res.status_code, 200, inst_res.text)
             self.assertTrue(inst_res.json()["installed"])
 
+        with patch(
+            "app.main.install_all_packages",
+            new=AsyncMock(return_value=(True, "Loaded all html libraries and modules successfully.")),
+        ):
+            bulk_res = self.client.post(
+                "/api/packages/install-all",
+                json={"language": "html"},
+            )
+            self.assertEqual(bulk_res.status_code, 200, bulk_res.text)
+            self.assertTrue(bulk_res.json()["installed"])
+
+        unsupported_bulk = self.client.post(
+            "/api/packages/install-all",
+            json={"language": "cpp"},
+        )
+        self.assertEqual(unsupported_bulk.status_code, 400)
+
         # Path traversal outside node_modules must return 404
         traversal = self.client.get("/api/html/vendor/../../secret.txt")
         self.assertEqual(traversal.status_code, 404)

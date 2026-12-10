@@ -1652,8 +1652,8 @@ def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) 
         return False, f"Timed out while downloading Go modules '{', '.join(targets)}'."
     if proc.returncode != 0:
         return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(targets))
-    # Pre-warm Go build cache for downloaded modules so `go run` completes sub-second
-    warm_pkgs = ["fmt", "strings", "sort", "math", "encoding/json"] + [f"{t}/..." for t in targets]
+    # Pre-warm Go build cache for downloaded modules so `go build` completes sub-second
+    warm_pkgs = ["fmt", "strings", "sort", "math", "encoding/json", *targets]
     subprocess.run(
         [go_bin, "build", *warm_pkgs],
         cwd=GO_WORKSPACE_DIR,

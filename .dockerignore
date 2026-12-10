@@ -1,6 +1,9 @@
 .git/
 .github/
 .DS_Store
+.env*
+.neon
+node_modules/
 backend/.venv/
 backend/.user_libs/
 backend/*.db

@@ -32,9 +32,12 @@ class RayCompilerTests(unittest.TestCase):
             max_output_chars=65536,
             database_path=self.test_db,
         )
-        # Patch default arg / module reference used by database helpers
-        database.init_db(self.test_db)
+        # Patch module settings before calling init_db so local .env.local Neon/B2 creds are never touched in tests
+        from app import db_sync as _db_sync
+
         self.db_patchers = [
+            patch("app.main.settings", database.settings),
+            patch("app.db_sync.settings", database.settings),
             patch("app.main.init_db", lambda: database.init_db(self.test_db)),
             patch(
                 "app.main.list_projects",
@@ -261,6 +264,8 @@ class RayCompilerTests(unittest.TestCase):
         ]
         for p in self.db_patchers:
             p.start()
+        _db_sync._restored_paths.discard(self.test_db.resolve())
+        database.init_db(self.test_db)
         self.client = TestClient(app)
 
     def tearDown(self) -> None:

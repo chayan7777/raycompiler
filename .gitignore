@@ -11,3 +11,6 @@ frontend/dist/
 .netlify/
 .vercel/
 .DS_Store
+.neon
+node_modules/
+.env.local

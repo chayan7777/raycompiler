@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from typing import Optional
+import xml.etree.ElementTree as ET
 
 import httpx
 
@@ -21,13 +24,16 @@ USER_LIBS_DIR = BASE_DIR / ".user_libs"
 PYTHON_LIBS_DIR = USER_LIBS_DIR / "python"
 NODE_LIBS_DIR = USER_LIBS_DIR / "node"
 RUBY_LIBS_DIR = USER_LIBS_DIR / "ruby"
+JAVA_LIBS_DIR = USER_LIBS_DIR / "java"
 GO_LIBS_DIR = USER_LIBS_DIR / "go"
+GO_WORKSPACE_DIR = GO_LIBS_DIR / "workspace"
+PHP_LIBS_DIR = USER_LIBS_DIR / "php"
 RUNTIMES_DIR = USER_LIBS_DIR / "runtimes"
 CPP_INCLUDE_DIR = USER_LIBS_DIR / "cpp"
 MPL_CONFIG_DIR = USER_LIBS_DIR / "mplconfig"
 
-PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@=\[\]<>!~,+-]{0,127}$")
-SINGLE_SPEC_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@=\[\]<>!~,+-]{0,99}$")
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._:/@=\[\]<>!~,+-]{0,127}$")
+SINGLE_SPEC_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._:/@=\[\]<>!~,+-]{0,99}$")
 
 PYTHON_IMPORT_TO_PYPI: dict[str, str] = {
     "bs4": "beautifulsoup4",
@@ -149,12 +155,12 @@ def _canonical_pkg_name(name: str) -> str:
 
 
 def _parse_requested_packages(raw: str) -> list[str]:
-    """Normalize user input like 'pip install numpy pandas', 'import cv2', quotes, or comma lists."""
-    text = raw.strip().strip("\"'`")
+    """Normalize user input like 'pip install numpy pandas', 'go get ...', 'import ...', or comma lists."""
+    text = raw.strip().strip("\"'`;")
     if not text:
         return []
     text = re.sub(
-        r"^(?:python3?\s+-m\s+pip\s+install|pip3?\s+install|npm\s+i(?:nstall)?|gem\s+install)\s+",
+        r"^(?:python3?\s+-m\s+pip\s+install|pip3?\s+install|npm\s+i(?:nstall)?|gem\s+install|go\s+get|composer\s+require|mvn\s+install)\s+",
         "",
         text,
         flags=re.IGNORECASE,
@@ -163,12 +169,12 @@ def _parse_requested_packages(raw: str) -> list[str]:
     if m_from:
         text = m_from.group(1)
     else:
-        m_imp = re.match(r"^import\s+([A-Za-z0-9_.,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?$", text)
+        m_imp = re.match(r"^import\s+([A-Za-z0-9_.*,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?;?$", text)
         if m_imp:
             text = m_imp.group(1)
 
     tokens = [
-        tok.strip().strip("\"'`")
+        tok.strip().strip("\"'`;")
         for tok in re.split(r"[\s,]+", text)
         if tok.strip() and not tok.strip().startswith("-")
     ]
@@ -266,6 +272,14 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
         LibraryEntry("<algorithm> / <numeric>", "algorithm", "STL Algorithms", "Sorting, binary search, accumulate, permutations", builtin=True),
         LibraryEntry("<cmath> / <complex>", "cmath", "Math", "Math functions and complex arithmetic", builtin=True),
         LibraryEntry("<thread> / <mutex> / <future>", "thread", "Concurrency", "C++17 multithreading primitives", builtin=True),
+        LibraryEntry("nlohmann/json", "nlohmann/json", "Data Formats", "JSON for Modern C++ (<nlohmann/json.hpp>)"),
+        LibraryEntry("Eigen", "eigen", "Data & Math", "Linear algebra, matrices, and vectors (<Eigen/Dense>)"),
+        LibraryEntry("doctest", "doctest", "Testing", "Fast single-header C++ test framework (<doctest/doctest.h>)"),
+        LibraryEntry("cpp-httplib", "cpp-httplib", "Web & APIs", "Single-header HTTP/HTTPS client & server (<httplib.h>)"),
+        LibraryEntry("argparse", "argparse", "CLI & Utilities", "Modern C++17 CLI argument parser (<argparse/argparse.hpp>)"),
+        LibraryEntry("magic_enum", "magic_enum", "Utilities", "Static reflection for enums (<magic_enum/magic_enum.hpp>)"),
+        LibraryEntry("toml++", "tomlplusplus", "Data Formats", "Single-header TOML parser & serializer (<toml++/toml.hpp>)"),
+        LibraryEntry("stb", "stb", "Imaging & Data", "Single-file image & data utilities (<stb_image.h>, <stb_ds.h>)"),
     ],
     "c": [
         LibraryEntry("<stdio.h> / <stdlib.h>", "stdio.h", "Standard C", "Standard I/O, memory allocation, conversions", builtin=True),
@@ -273,12 +287,26 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
         LibraryEntry("<math.h>", "math.h", "Math", "Trigonometry, powers, logarithms (-lm linked)", builtin=True),
         LibraryEntry("<stdint.h> / <stdbool.h>", "stdint.h", "Types", "Fixed-width integers and boolean types", builtin=True),
         LibraryEntry("<time.h> / <limits.h>", "time.h", "Utilities", "Time utilities and numeric limits", builtin=True),
+        LibraryEntry("uthash", "uthash", "Data Structures", "Hash tables, dynamic arrays & lists (<uthash.h>, <utarray.h>)"),
+        LibraryEntry("stb", "stb", "Imaging & Data", "Type-safe dynamic arrays & image headers (<stb_ds.h>, <stb_image.h>)"),
+        LibraryEntry("klib", "klib", "Data Structures", "Lightweight generic C hashmaps & vectors (<khash.h>, <kvec.h>)"),
+        LibraryEntry("acutest", "acutest", "Testing", "Single-header C unit testing framework (<acutest.h>)"),
+        LibraryEntry("greatest", "greatest", "Testing", "Single-header C test runner (<greatest.h>)"),
     ],
     "java": [
         LibraryEntry("java.util.* (ArrayList, HashMap, Scanner)", "java.util", "Java Core", "Collections, streams, and Scanner I/O", builtin=True),
         LibraryEntry("java.math.* (BigInteger, BigDecimal)", "java.math", "Math", "Arbitrary-precision arithmetic", builtin=True),
         LibraryEntry("java.time.* (LocalDate, Duration)", "java.time", "Date & Time", "Modern ISO date and time API", builtin=True),
         LibraryEntry("java.io.* / java.nio.*", "java.io", "I/O", "Streams, readers, and NIO buffers", builtin=True),
+        LibraryEntry("Gson (Google JSON)", "com.google.code.gson:gson", "Data Formats", "Convert Java objects to JSON and back (com.google.gson)"),
+        LibraryEntry("org.json (JSON-java)", "org.json:json", "Data Formats", "Lightweight JSONObject and JSONArray parser"),
+        LibraryEntry("Google Guava", "com.google.guava:guava", "Utilities", "Immutable collections, caching, strings, and graphs"),
+        LibraryEntry("Apache Commons Lang 3", "org.apache.commons:commons-lang3", "Utilities", "StringUtils, ArrayUtils, NumberUtils, and core helpers"),
+        LibraryEntry("Apache Commons Math 3", "org.apache.commons:commons-math3", "Data & Math", "Linear algebra, statistics, optimization, and probability"),
+        LibraryEntry("jsoup (HTML Parser)", "org.jsoup:jsoup", "Web & Parsing", "HTML parser with DOM navigation and CSS selectors"),
+        LibraryEntry("Jackson Databind", "com.fasterxml.jackson.core:jackson-databind", "Data Formats", "Fast JSON ObjectMapper and data binding"),
+        LibraryEntry("Apache Commons IO", "commons-io:commons-io", "I/O", "Stream, file, comparator, and IOUtils utilities"),
+        LibraryEntry("SLF4J Logger", "org.slf4j:slf4j-simple", "CLI & Utilities", "Standard Java logging facade and simple logger"),
     ],
     "bash": [
         LibraryEntry("awk / sed / grep / jq", "coreutils", "Shell Tools", "Unix text processing & stream utilities", builtin=True),
@@ -288,6 +316,13 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
         LibraryEntry("fmt / strings / sort / math", "fmt", "Go Stdlib", "Core formatting, sorting, and math packages", builtin=True),
         LibraryEntry("encoding/json / net/http", "encoding/json", "Web & Data", "Built-in JSON encoding and HTTP server/client", builtin=True),
         LibraryEntry("sync / time / crypto", "sync", "Concurrency", "Goroutine synchronization and crypto", builtin=True),
+        LibraryEntry("google/uuid", "github.com/google/uuid", "Utilities", "RFC 4122 UUID generation and parsing"),
+        LibraryEntry("stretchr/testify", "github.com/stretchr/testify", "Testing", "Assertions, require checks, and mock toolkit"),
+        LibraryEntry("yaml.v3", "gopkg.in/yaml.v3", "Data Formats", "YAML v3 encoder and decoder for Go"),
+        LibraryEntry("fatih/color", "github.com/fatih/color", "CLI & Utilities", "ANSI terminal colored text output"),
+        LibraryEntry("samber/lo", "github.com/samber/lo", "Utilities", "Lodash-style Go generics slice, map, and helper utilities"),
+        LibraryEntry("shopspring/decimal", "github.com/shopspring/decimal", "Data & Math", "Arbitrary-precision fixed-point decimal numbers"),
+        LibraryEntry("golang.org/x/text", "golang.org/x/text", "NLP & Text", "Unicode normalization, collation, and text transforms"),
     ],
     "rust": [
         LibraryEntry("std::collections (Vec, HashMap, BTreeMap)", "std::collections", "Rust Stdlib", "Zero-cost standard collections", builtin=True),
@@ -300,6 +335,13 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
     ],
     "php": [
         LibraryEntry("SPL / JSON / PDO / DateTime", "spl", "PHP Core", "Standard PHP Library, JSON, and DateTime", builtin=True),
+        LibraryEntry("ramsey/uuid", "ramsey/uuid", "Utilities", "RFC 4122 & 9562 UUID generator for PHP"),
+        LibraryEntry("nesbot/carbon", "nesbot/carbon", "Date & Time", "Expressive immutable DateTime API extension"),
+        LibraryEntry("monolog/monolog", "monolog/monolog", "CLI & Utilities", "PSR-3 structured logging library"),
+        LibraryEntry("vlucas/phpdotenv", "vlucas/phpdotenv", "Configuration", "Load .env configuration variables safely"),
+        LibraryEntry("symfony/yaml", "symfony/yaml", "Data Formats", "Load and dump YAML configuration strings"),
+        LibraryEntry("erusev/parsedown", "erusev/parsedown", "Markdown & Text", "Fast CommonMark-compatible Markdown parser"),
+        LibraryEntry("fakerphp/faker", "fakerphp/faker", "Testing & Data", "Generate synthetic names, addresses, and datasets"),
     ],
     "html": [
         # Built-in Web Platform Standards & Browser Modules
@@ -589,12 +631,297 @@ def _installed_ruby_packages() -> set[str]:
     return installed
 
 
+JAVA_ALIASES: dict[str, str] = {
+    "gson": "com.google.code.gson:gson",
+    "com.google.gson": "com.google.code.gson:gson",
+    "json": "org.json:json",
+    "org.json": "org.json:json",
+    "guava": "com.google.guava:guava",
+    "com.google.common": "com.google.guava:guava",
+    "commons-lang3": "org.apache.commons:commons-lang3",
+    "org.apache.commons.lang3": "org.apache.commons:commons-lang3",
+    "commons-math3": "org.apache.commons:commons-math3",
+    "org.apache.commons.math3": "org.apache.commons:commons-math3",
+    "jsoup": "org.jsoup:jsoup",
+    "org.jsoup": "org.jsoup:jsoup",
+    "jackson": "com.fasterxml.jackson.core:jackson-databind",
+    "jackson-databind": "com.fasterxml.jackson.core:jackson-databind",
+    "com.fasterxml.jackson": "com.fasterxml.jackson.core:jackson-databind",
+    "commons-io": "commons-io:commons-io",
+    "org.apache.commons.io": "commons-io:commons-io",
+    "slf4j": "org.slf4j:slf4j-simple",
+    "slf4j-simple": "org.slf4j:slf4j-simple",
+    "org.slf4j": "org.slf4j:slf4j-simple",
+    "okhttp": "com.squareup.okhttp3:okhttp",
+    "okhttp3": "com.squareup.okhttp3:okhttp",
+    "junit": "org.junit.jupiter:junit-jupiter-api",
+    "junit5": "org.junit.jupiter:junit-jupiter-api",
+    "lombok": "org.projectlombok:lombok",
+}
+
+CPP_HEADER_ALIASES: dict[str, str] = {
+    "nlohmann/json": "nlohmann/json",
+    "nlohmann-json": "nlohmann/json",
+    "nlohmann_json": "nlohmann/json",
+    "nlohmann": "nlohmann/json",
+    "json": "nlohmann/json",
+    "nlohmann/json.hpp": "nlohmann/json",
+    "eigen": "eigen",
+    "eigen3": "eigen",
+    "eigen/dense": "eigen",
+    "doctest": "doctest",
+    "doctest/doctest": "doctest",
+    "doctest/doctest.h": "doctest",
+    "cpp-httplib": "cpp-httplib",
+    "httplib": "cpp-httplib",
+    "httplib.h": "cpp-httplib",
+    "argparse": "argparse",
+    "p-ranav/argparse": "argparse",
+    "argparse/argparse.hpp": "argparse",
+    "magic_enum": "magic_enum",
+    "neargye/magic_enum": "magic_enum",
+    "magic_enum/magic_enum.hpp": "magic_enum",
+    "tomlplusplus": "tomlplusplus",
+    "toml++": "tomlplusplus",
+    "marzer/tomlplusplus": "tomlplusplus",
+    "toml.hpp": "tomlplusplus",
+    "toml++/toml.hpp": "tomlplusplus",
+    "stb": "stb",
+    "stb_image.h": "stb",
+    "stb_ds.h": "stb",
+}
+
+C_HEADER_ALIASES: dict[str, str] = {
+    "uthash": "uthash",
+    "uthash.h": "uthash",
+    "utarray.h": "uthash",
+    "utlist.h": "uthash",
+    "stb": "stb",
+    "stb_ds.h": "stb",
+    "stb_image.h": "stb",
+    "klib": "klib",
+    "khash.h": "klib",
+    "kvec.h": "klib",
+    "acutest": "acutest",
+    "acutest.h": "acutest",
+    "greatest": "greatest",
+    "greatest.h": "greatest",
+}
+
+HEADER_RECIPES: dict[str, dict] = {
+    "nlohmann/json": {
+        "files": [
+            ("https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp", "nlohmann/json.hpp"),
+        ],
+        "probes": ["nlohmann/json.hpp"],
+    },
+    "eigen": {
+        "tarball": (
+            "https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz",
+            "Eigen",
+            "Eigen",
+        ),
+        "probes": ["Eigen/Dense"],
+    },
+    "doctest": {
+        "files": [
+            ("https://raw.githubusercontent.com/doctest/doctest/v2.4.11/doctest/doctest.h", "doctest/doctest.h"),
+        ],
+        "probes": ["doctest/doctest.h"],
+    },
+    "cpp-httplib": {
+        "files": [
+            ("https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.18.3/httplib.h", "httplib.h"),
+        ],
+        "probes": ["httplib.h"],
+    },
+    "argparse": {
+        "files": [
+            ("https://raw.githubusercontent.com/p-ranav/argparse/v3.1/include/argparse/argparse.hpp", "argparse/argparse.hpp"),
+        ],
+        "probes": ["argparse/argparse.hpp"],
+    },
+    "magic_enum": {
+        "files": [
+            ("https://raw.githubusercontent.com/Neargye/magic_enum/v0.9.7/include/magic_enum/magic_enum.hpp", "magic_enum/magic_enum.hpp"),
+        ],
+        "probes": ["magic_enum/magic_enum.hpp"],
+    },
+    "tomlplusplus": {
+        "files": [
+            ("https://raw.githubusercontent.com/marzer/tomlplusplus/v3.4.0/toml.hpp", "toml++/toml.hpp"),
+        ],
+        "probes": ["toml++/toml.hpp"],
+    },
+    "stb": {
+        "files": [
+            ("https://raw.githubusercontent.com/nothings/stb/master/stb_image.h", "stb_image.h"),
+            ("https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h", "stb_image_write.h"),
+            ("https://raw.githubusercontent.com/nothings/stb/master/stb_ds.h", "stb_ds.h"),
+        ],
+        "probes": ["stb_ds.h", "stb_image.h"],
+    },
+    "uthash": {
+        "files": [
+            ("https://raw.githubusercontent.com/troydhanson/uthash/v2.3.0/src/uthash.h", "uthash.h"),
+            ("https://raw.githubusercontent.com/troydhanson/uthash/v2.3.0/src/utarray.h", "utarray.h"),
+            ("https://raw.githubusercontent.com/troydhanson/uthash/v2.3.0/src/utlist.h", "utlist.h"),
+            ("https://raw.githubusercontent.com/troydhanson/uthash/v2.3.0/src/utstring.h", "utstring.h"),
+        ],
+        "probes": ["uthash.h"],
+    },
+    "klib": {
+        "files": [
+            ("https://raw.githubusercontent.com/attractivechaos/klib/master/khash.h", "khash.h"),
+            ("https://raw.githubusercontent.com/attractivechaos/klib/master/kvec.h", "kvec.h"),
+            ("https://raw.githubusercontent.com/attractivechaos/klib/master/ksort.h", "ksort.h"),
+            ("https://raw.githubusercontent.com/attractivechaos/klib/master/klist.h", "klist.h"),
+        ],
+        "probes": ["khash.h", "kvec.h"],
+    },
+    "acutest": {
+        "files": [
+            ("https://raw.githubusercontent.com/mity/acutest/master/include/acutest.h", "acutest.h"),
+        ],
+        "probes": ["acutest.h"],
+    },
+    "greatest": {
+        "files": [
+            ("https://raw.githubusercontent.com/silentbicycle/greatest/v1.5.0/greatest.h", "greatest.h"),
+        ],
+        "probes": ["greatest.h"],
+    },
+}
+
+GO_ALIASES: dict[str, str] = {
+    "uuid": "github.com/google/uuid",
+    "testify": "github.com/stretchr/testify",
+    "yaml": "gopkg.in/yaml.v3",
+    "yaml.v3": "gopkg.in/yaml.v3",
+    "color": "github.com/fatih/color",
+    "lo": "github.com/samber/lo",
+    "decimal": "github.com/shopspring/decimal",
+    "x/text": "golang.org/x/text",
+}
+
+PHP_ALIASES: dict[str, str] = {
+    "uuid": "ramsey/uuid",
+    "carbon": "nesbot/carbon",
+    "monolog": "monolog/monolog",
+    "dotenv": "vlucas/phpdotenv",
+    "phpdotenv": "vlucas/phpdotenv",
+    "yaml": "symfony/yaml",
+    "parsedown": "erusev/parsedown",
+    "faker": "fakerphp/faker",
+}
+
+
+def _read_manifest(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_manifest(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _installed_java_packages() -> set[str]:
+    """Return installed Java Maven coordinates (group:artifact) inside JAVA_LIBS_DIR."""
+    installed: set[str] = set()
+    if not JAVA_LIBS_DIR.exists():
+        return installed
+    manifest = _read_manifest(JAVA_LIBS_DIR / "manifest.json")
+    artifacts = manifest.get("artifacts", {})
+    if isinstance(artifacts, dict):
+        for coord, meta in artifacts.items():
+            jars = meta.get("jars", []) if isinstance(meta, dict) else []
+            if any((JAVA_LIBS_DIR / j).is_file() for j in jars):
+                installed.add(coord.lower())
+    for jar_path in JAVA_LIBS_DIR.glob("*.jar"):
+        stem = re.sub(r"-[0-9].*$", "", jar_path.stem)
+        if stem:
+            installed.add(stem.lower())
+    return installed
+
+
+def _installed_header_packages(language: str) -> set[str]:
+    """Return installed header-only C or C++ package identifiers inside CPP_INCLUDE_DIR."""
+    installed: set[str] = set()
+    if not CPP_INCLUDE_DIR.exists():
+        return installed
+    manifest = _read_manifest(CPP_INCLUDE_DIR / f"{language}_manifest.json")
+    packages = manifest.get("packages", {})
+    if isinstance(packages, dict):
+        for pkg_id, probes in packages.items():
+            if isinstance(probes, list) and probes and all((CPP_INCLUDE_DIR / p).exists() for p in probes):
+                installed.add(pkg_id.lower())
+    catalog_ids = {e.package for e in LIBRARY_CATALOG.get(language, []) if not e.builtin}
+    for pkg_id in catalog_ids:
+        recipe = HEADER_RECIPES.get(pkg_id)
+        if recipe:
+            probes = recipe.get("probes", [])
+            if probes and all((CPP_INCLUDE_DIR / p).exists() for p in probes):
+                installed.add(pkg_id.lower())
+    return installed
+
+
+def _installed_go_packages() -> set[str]:
+    """Return installed Go module paths recorded in GO_WORKSPACE_DIR/go.mod."""
+    go_mod = GO_WORKSPACE_DIR / "go.mod"
+    if not go_mod.exists():
+        return set()
+    installed: set[str] = set()
+    in_block = False
+    for raw_line in go_mod.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if line.startswith("require ("):
+            in_block = True
+            continue
+        if in_block and line == ")":
+            in_block = False
+            continue
+        target = line
+        if line.startswith("require "):
+            target = line[len("require "):].strip()
+        elif not in_block:
+            continue
+        mod_path = target.split()[0] if target else ""
+        if mod_path and "/" in mod_path:
+            installed.add(mod_path.lower())
+    return installed
+
+
+def _installed_php_packages() -> set[str]:
+    """Return installed Composer packages in PHP_LIBS_DIR."""
+    autoload = PHP_LIBS_DIR / "vendor" / "autoload.php"
+    composer_json = PHP_LIBS_DIR / "composer.json"
+    if not autoload.exists() or not composer_json.exists():
+        return set()
+    data = _read_manifest(composer_json)
+    req = data.get("require", {})
+    if not isinstance(req, dict):
+        return set()
+    return {k.lower() for k in req.keys() if "/" in k}
+
+
 def list_packages(language: str) -> dict:
     """Return catalog entries + any extra user-installed packages for a language."""
     entries = LIBRARY_CATALOG.get(language, [])
     installed_python = _installed_python_packages() if language == "python" else set()
     installed_node = _installed_node_packages() if language in {"javascript", "typescript", "html"} else set()
     installed_ruby = _installed_ruby_packages() if language == "ruby" else set()
+    installed_java = _installed_java_packages() if language == "java" else set()
+    installed_headers = _installed_header_packages(language) if language in {"cpp", "c"} else set()
+    installed_go = _installed_go_packages() if language == "go" else set()
+    installed_php = _installed_php_packages() if language == "php" else set()
 
     items: list[dict] = []
     seen_packages: set[str] = set()
@@ -609,10 +936,19 @@ def list_packages(language: str) -> dict:
             is_installed = entry.package in installed_node
         elif language == "ruby":
             is_installed = entry.package.lower() in installed_ruby
+        elif language == "java":
+            artifact_only = entry.package.split(":")[-1].lower()
+            is_installed = entry.package.lower() in installed_java or artifact_only in installed_java
+        elif language in {"cpp", "c"}:
+            is_installed = entry.package.lower() in installed_headers
+        elif language == "go":
+            is_installed = entry.package.lower() in installed_go
+        elif language == "php":
+            is_installed = entry.package.lower() in installed_php
         else:
             is_installed = entry.builtin
 
-        seen_packages.add(norm if language == "python" else entry.package)
+        seen_packages.add(norm if language == "python" else entry.package.lower() if language in {"java", "cpp", "c", "go", "php", "ruby"} else entry.package)
         item = {
             "name": entry.name,
             "package": entry.package,
@@ -672,8 +1008,78 @@ def list_packages(language: str) -> dict:
                         "installed": True,
                     }
                 )
+    elif language == "java":
+        manifest = _read_manifest(JAVA_LIBS_DIR / "manifest.json")
+        artifacts = manifest.get("artifacts", {})
+        if isinstance(artifacts, dict):
+            for coord in sorted(artifacts.keys()):
+                if coord.lower() not in seen_packages:
+                    seen_packages.add(coord.lower())
+                    items.append(
+                        {
+                            "name": coord.split(":")[-1],
+                            "package": coord,
+                            "category": "Installed JAR",
+                            "description": f"Loaded Maven Central artifact ({coord})",
+                            "builtin": False,
+                            "installed": True,
+                        }
+                    )
+    elif language in {"cpp", "c"}:
+        for pkg_name in sorted(installed_headers):
+            if pkg_name not in seen_packages:
+                seen_packages.add(pkg_name)
+                items.append(
+                    {
+                        "name": pkg_name,
+                        "package": pkg_name,
+                        "category": "Installed Header",
+                        "description": f"Loaded {language.upper()} header library",
+                        "builtin": False,
+                        "installed": True,
+                    }
+                )
+    elif language == "go":
+        for mod_name in sorted(installed_go):
+            if mod_name not in seen_packages:
+                seen_packages.add(mod_name)
+                items.append(
+                    {
+                        "name": mod_name.split("/")[-1],
+                        "package": mod_name,
+                        "category": "Installed Module",
+                        "description": f"Loaded Go module ({mod_name})",
+                        "builtin": False,
+                        "installed": True,
+                    }
+                )
+    elif language == "php":
+        for pkg_name in sorted(installed_php):
+            if pkg_name not in seen_packages:
+                seen_packages.add(pkg_name)
+                items.append(
+                    {
+                        "name": pkg_name,
+                        "package": pkg_name,
+                        "category": "Installed Library",
+                        "description": f"Loaded Composer package ({pkg_name})",
+                        "builtin": False,
+                        "installed": True,
+                    }
+                )
 
-    supports_install = language in {"python", "javascript", "typescript", "ruby", "html"}
+    supports_install = language in {
+        "python",
+        "javascript",
+        "typescript",
+        "ruby",
+        "html",
+        "java",
+        "cpp",
+        "c",
+        "go",
+        "php",
+    }
     return {
         "language": language,
         "supports_install": supports_install,
@@ -729,6 +1135,41 @@ def detect_missing_library(
             pkg = m.group(1).split("/")[0].strip()
             if SINGLE_SPEC_RE.match(pkg):
                 return pkg, pkg
+
+    if language == "java":
+        m = re.search(r"package\s+([A-Za-z0-9_.]+)\s+does not exist", combined)
+        if m:
+            java_pkg = m.group(1).strip()
+            mapped = JAVA_ALIASES.get(java_pkg.lower())
+            if not mapped:
+                for prefix, coord in JAVA_ALIASES.items():
+                    if "." in prefix and java_pkg.lower().startswith(prefix):
+                        mapped = coord
+                        break
+            if mapped:
+                return java_pkg, mapped
+            return java_pkg, java_pkg.split(".")[-1]
+
+    if language in {"cpp", "c"}:
+        m = re.search(r"fatal error:\s+([^\s:]+):\s+No such file or directory", combined)
+        if m:
+            hdr = m.group(1).strip()
+            aliases = CPP_HEADER_ALIASES if language == "cpp" else C_HEADER_ALIASES
+            mapped = aliases.get(hdr.lower())
+            if mapped:
+                return hdr, mapped
+
+    if language == "go":
+        m = re.search(
+            r"(?:package\s+([^\s]+)\s+is not in std|no required module provides package\s+([^\s;]+))",
+            combined,
+        )
+        if m:
+            mod_path = (m.group(1) or m.group(2) or "").strip()
+            if mod_path and "/" in mod_path:
+                parts = mod_path.split("/")
+                root_mod = "/".join(parts[:3]) if len(parts) >= 3 else mod_path
+                return mod_path, root_mod
 
     return None, None
 
@@ -909,7 +1350,339 @@ def install_package_local(language: str, package: str) -> tuple[bool, str]:
             return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(tokens))
         return True, f"Loaded '{', '.join(tokens)}' successfully."
 
+    if language == "java":
+        return _install_java_maven(tokens)
+
+    if language in {"cpp", "c"}:
+        return _install_header_libs(language, tokens)
+
+    if language == "go":
+        return _install_go_modules(tokens, exec_path, env)
+
+    if language == "php":
+        return _install_php_packages(tokens, exec_path, env)
+
     return False, f"On-demand package downloads are not supported for {language}."
+
+
+def _xml_text(parent: Optional[ET.Element], tag: str) -> str:
+    if parent is None:
+        return ""
+    for child in parent:
+        local = child.tag.split("}")[-1]
+        if local == tag and child.text:
+            return child.text.strip()
+    return ""
+
+
+def _resolve_maven_coord(client: httpx.Client, token: str) -> Optional[tuple[str, str, Optional[str]]]:
+    mapped = JAVA_ALIASES.get(token.lower(), token)
+    parts = mapped.split(":")
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return parts[0], parts[1], None
+    if len(parts) >= 3 and parts[0] and parts[1] and parts[2]:
+        return parts[0], parts[1], parts[2]
+    try:
+        resp = client.get(
+            "https://search.maven.org/solrsearch/select",
+            params={"q": f'a:"{mapped}"', "rows": 1, "wt": "json"},
+        )
+        if resp.status_code == 200:
+            docs = resp.json().get("response", {}).get("docs", [])
+            if docs:
+                doc = docs[0]
+                return str(doc["g"]), str(doc["a"]), str(doc.get("latestVersion") or "") or None
+    except Exception:
+        pass
+    return None
+
+
+def _latest_maven_version(client: httpx.Client, group_id: str, artifact_id: str) -> Optional[str]:
+    g_path = group_id.replace(".", "/")
+    url = f"https://repo1.maven.org/maven2/{g_path}/{artifact_id}/maven-metadata.xml"
+    resp = client.get(url)
+    if resp.status_code != 200:
+        return None
+    try:
+        root = ET.fromstring(resp.text)
+    except ET.ParseError:
+        return None
+    for child in root:
+        if child.tag.split("}")[-1] == "versioning":
+            rel = _xml_text(child, "release") or _xml_text(child, "latest")
+            if rel:
+                return rel
+            for sub in child:
+                if sub.tag.split("}")[-1] == "versions":
+                    versions = [v.text.strip() for v in sub if v.text and v.text.strip()]
+                    if versions:
+                        return versions[-1]
+    return None
+
+
+def _download_maven_tree(
+    client: httpx.Client,
+    group_id: str,
+    artifact_id: str,
+    version: Optional[str],
+    visited: set[tuple[str, str]],
+    downloaded_jars: list[str],
+    depth: int = 0,
+) -> Optional[str]:
+    if depth > 2 or len(visited) >= 25:
+        return None
+    key = (group_id.lower(), artifact_id.lower())
+    if key in visited:
+        return None
+    visited.add(key)
+
+    resolved_ver = version or _latest_maven_version(client, group_id, artifact_id)
+    if not resolved_ver:
+        return None
+
+    g_path = group_id.replace(".", "/")
+    base_url = f"https://repo1.maven.org/maven2/{g_path}/{artifact_id}/{resolved_ver}"
+    jar_name = f"{artifact_id}-{resolved_ver}.jar"
+    jar_path = JAVA_LIBS_DIR / jar_name
+    if not jar_path.exists():
+        jar_resp = client.get(f"{base_url}/{jar_name}")
+        if jar_resp.status_code == 200 and jar_resp.content:
+            jar_path.write_bytes(jar_resp.content)
+        elif depth == 0:
+            return None
+
+    if jar_path.exists():
+        downloaded_jars.append(jar_name)
+
+    if depth < 2:
+        pom_resp = client.get(f"{base_url}/{artifact_id}-{resolved_ver}.pom")
+        if pom_resp.status_code == 200:
+            try:
+                pom_root = ET.fromstring(pom_resp.text)
+                props: dict[str, str] = {"project.version": resolved_ver, "version": resolved_ver}
+                for child in pom_root:
+                    if child.tag.split("}")[-1] == "properties":
+                        for prop in child:
+                            pname = prop.tag.split("}")[-1]
+                            if prop.text:
+                                props[pname] = prop.text.strip()
+                for child in pom_root:
+                    if child.tag.split("}")[-1] == "dependencies":
+                        for dep in child:
+                            if dep.tag.split("}")[-1] != "dependency":
+                                continue
+                            scope = (_xml_text(dep, "scope") or "compile").lower()
+                            optional = _xml_text(dep, "optional").lower()
+                            if optional == "true" or scope not in {"compile", "runtime"}:
+                                continue
+                            dg = _xml_text(dep, "groupId")
+                            da = _xml_text(dep, "artifactId")
+                            dv = _xml_text(dep, "version")
+                            if dv.startswith("${") and dv.endswith("}"):
+                                dv = props.get(dv[2:-1], "")
+                            if not dg or not da or "${" in dg or "${" in da or "${" in dv:
+                                continue
+                            _download_maven_tree(
+                                client,
+                                dg,
+                                da,
+                                dv or None,
+                                visited,
+                                downloaded_jars,
+                                depth + 1,
+                            )
+            except ET.ParseError:
+                pass
+    return resolved_ver
+
+
+def _install_java_maven(tokens: list[str]) -> tuple[bool, str]:
+    JAVA_LIBS_DIR.mkdir(parents=True, exist_ok=True)
+    manifest_path = JAVA_LIBS_DIR / "manifest.json"
+    manifest = _read_manifest(manifest_path)
+    artifacts = manifest.setdefault("artifacts", {})
+    if not isinstance(artifacts, dict):
+        artifacts = {}
+        manifest["artifacts"] = artifacts
+
+    loaded: list[str] = []
+    with httpx.Client(timeout=45.0, follow_redirects=True) as client:
+        for tok in tokens:
+            coord = _resolve_maven_coord(client, tok)
+            if not coord:
+                return False, f"Could not find Java library '{tok}' on Maven Central."
+            group_id, artifact_id, ver = coord
+            visited: set[tuple[str, str]] = set()
+            jars: list[str] = []
+            resolved_ver = _download_maven_tree(client, group_id, artifact_id, ver, visited, jars)
+            if not resolved_ver or not jars:
+                return False, f"Could not download Maven artifact '{group_id}:{artifact_id}'."
+            full_coord = f"{group_id}:{artifact_id}"
+            artifacts[full_coord] = {"version": resolved_ver, "jars": jars}
+            loaded.append(f"{full_coord}:{resolved_ver}")
+
+    _write_manifest(manifest_path, manifest)
+    return True, f"Loaded '{', '.join(loaded)}' successfully."
+
+
+def _install_header_libs(language: str, tokens: list[str]) -> tuple[bool, str]:
+    CPP_INCLUDE_DIR.mkdir(parents=True, exist_ok=True)
+    manifest_path = CPP_INCLUDE_DIR / f"{language}_manifest.json"
+    manifest = _read_manifest(manifest_path)
+    packages = manifest.setdefault("packages", {})
+    if not isinstance(packages, dict):
+        packages = {}
+        manifest["packages"] = packages
+
+    aliases = CPP_HEADER_ALIASES if language == "cpp" else C_HEADER_ALIASES
+    loaded: list[str] = []
+
+    with httpx.Client(timeout=45.0, follow_redirects=True) as client:
+        for tok in tokens:
+            canonical = aliases.get(tok.lower(), tok)
+            recipe = HEADER_RECIPES.get(canonical)
+            if recipe:
+                if "files" in recipe:
+                    for url, rel_dest in recipe["files"]:
+                        resp = client.get(url)
+                        if resp.status_code != 200 or not resp.content:
+                            return False, f"Failed to download '{canonical}' header ({rel_dest})."
+                        dest = CPP_INCLUDE_DIR / rel_dest
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(resp.content)
+                elif "tarball" in recipe:
+                    url, sub_dir, dest_dir_name = recipe["tarball"]
+                    resp = client.get(url)
+                    if resp.status_code != 200 or not resp.content:
+                        return False, f"Failed to download '{canonical}' archive."
+                    target_root = (CPP_INCLUDE_DIR / dest_dir_name).resolve()
+                    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile():
+                                continue
+                            parts = Path(member.name).parts
+                            # Archive root folder is parts[0]; match parts[1] == sub_dir
+                            if len(parts) < 3 or parts[1] != sub_dir:
+                                continue
+                            rel = Path(*parts[2:])
+                            dest = (target_root / rel).resolve()
+                            if target_root not in dest.parents and dest != target_root:
+                                continue
+                            extracted = tf.extractfile(member)
+                            if extracted is not None:
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(extracted.read())
+                packages[canonical] = recipe["probes"]
+                loaded.append(canonical)
+                continue
+
+            # Custom GitHub owner/repo header fallback
+            if re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", canonical):
+                url = f"https://github.com/{canonical}/archive/HEAD.tar.gz"
+                resp = client.get(url)
+                if resp.status_code != 200 or not resp.content:
+                    return False, f"Could not find header library '{tok}' on GitHub."
+                probes: list[str] = []
+                with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        if not member.name.endswith((".h", ".hpp", ".hh", ".hxx")):
+                            continue
+                        parts = Path(member.name).parts
+                        if len(parts) < 2:
+                            continue
+                        rel_parts = parts[2:] if len(parts) >= 3 and parts[1] == "include" else parts[1:]
+                        rel = Path(*rel_parts)
+                        dest = (CPP_INCLUDE_DIR / rel).resolve()
+                        if CPP_INCLUDE_DIR.resolve() not in dest.parents:
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_bytes(extracted.read())
+                            if len(probes) < 3:
+                                probes.append(rel.as_posix())
+                if not probes:
+                    return False, f"No C/C++ header files found in '{canonical}'."
+                packages[canonical] = probes
+                loaded.append(canonical)
+                continue
+
+            return False, (
+                f"Header library '{tok}' was not found. Use a catalog name (e.g. "
+                + ("nlohmann/json, eigen, doctest, cpp-httplib" if language == "cpp" else "uthash, stb, klib, acutest")
+                + ") or GitHub 'owner/repo'."
+            )
+
+    _write_manifest(manifest_path, manifest)
+    return True, f"Loaded '{', '.join(loaded)}' successfully."
+
+
+def _install_go_modules(tokens: list[str], exec_path: str, env: dict[str, str]) -> tuple[bool, str]:
+    go_bin = shutil.which("go", path=exec_path)
+    if not go_bin:
+        return False, "Go toolchain is not installed on this runtime."
+    GO_WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    go_mod = GO_WORKSPACE_DIR / "go.mod"
+    if not go_mod.exists():
+        go_mod.write_text("module ray_user_code\n\ngo 1.21\n", encoding="utf-8")
+
+    targets = [GO_ALIASES.get(tok.lower(), tok) for tok in tokens]
+    go_env = env.copy()
+    go_env["GOPATH"] = str(GO_LIBS_DIR)
+    go_env["GOMODCACHE"] = str(GO_LIBS_DIR / "pkg" / "mod")
+    go_env["GO111MODULE"] = "on"
+    try:
+        proc = subprocess.run(
+            [go_bin, "get", *targets],
+            cwd=GO_WORKSPACE_DIR,
+            env=go_env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Timed out while downloading Go modules '{', '.join(targets)}'."
+    if proc.returncode != 0:
+        return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(targets))
+    return True, f"Loaded '{', '.join(targets)}' successfully."
+
+
+def _install_php_packages(tokens: list[str], exec_path: str, env: dict[str, str]) -> tuple[bool, str]:
+    php_bin = shutil.which("php", path=exec_path)
+    composer_bin = shutil.which("composer", path=exec_path)
+    if not php_bin or not composer_bin:
+        return False, "Composer / PHP CLI is not installed on this runtime."
+    PHP_LIBS_DIR.mkdir(parents=True, exist_ok=True)
+    composer_json = PHP_LIBS_DIR / "composer.json"
+    if not composer_json.exists():
+        composer_json.write_text("{}\n", encoding="utf-8")
+
+    targets = [PHP_ALIASES.get(tok.lower(), tok) for tok in tokens]
+    php_env = env.copy()
+    php_env["COMPOSER_ALLOW_SUPERUSER"] = "1"
+    try:
+        proc = subprocess.run(
+            [
+                composer_bin,
+                "require",
+                "--no-interaction",
+                "--no-progress",
+                "--working-dir",
+                str(PHP_LIBS_DIR),
+                *targets,
+            ],
+            env=php_env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Timed out while downloading PHP packages '{', '.join(targets)}'."
+    if proc.returncode != 0:
+        return False, _summarize_installer_error(f"{proc.stderr}\n{proc.stdout}", ", ".join(targets))
+    return True, f"Loaded '{', '.join(targets)}' successfully."
 
 
 async def install_package(
@@ -963,7 +1736,7 @@ async def install_all_packages(
     if not missing:
         return True, f"All {language} catalog libraries are already loaded."
 
-    if language in {"javascript", "typescript", "html", "ruby", "python"}:
+    if language in {"javascript", "typescript", "html", "ruby", "python", "java", "cpp", "c", "go", "php"}:
         # Install in batches of 15 so long pip/npm lists resolve cleanly
         batch_size = 15
         failed: list[str] = []

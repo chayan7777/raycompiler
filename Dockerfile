@@ -4,9 +4,13 @@ FROM python:3.13-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     EXECUTION_MODE=hybrid \
-    NLTK_DATA=/usr/local/share/nltk_data
+    NLTK_DATA=/usr/local/share/nltk_data \
+    PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /app
+
+COPY --from=golang:1.23-bookworm /usr/local/go /usr/local/go
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 
 # Install C, C++, Java, Go, Rust, Ruby, PHP, and Node.js 22 (JS/TS + web modules)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,14 +21,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       g++ \
       gcc \
       gnupg \
-      golang-go \
       make \
       php-cli \
+      php-curl \
+      php-mbstring \
+      php-xml \
+      php-zip \
       pkg-config \
       ruby-dev \
       ruby-full \
       ruby-nokogiri \
       rustc \
+      unzip \
       zlib1g-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
@@ -64,6 +72,9 @@ RUN GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby 
       gem install --no-document --install-dir /app/backend/.user_libs/ruby httparty \
     && (GEM_HOME=/app/backend/.user_libs/ruby GEM_PATH=/app/backend/.user_libs/ruby \
       gem install --no-document --install-dir /app/backend/.user_libs/ruby nokogiri || true)
+
+# Pre-load curated Java (Maven JARs), C++ & C (headers), Go (modules), and PHP (Composer) libraries
+RUN cd /app/backend && python -c "import asyncio; from app.packages import install_all_packages; res=[(l, *asyncio.run(install_all_packages(l))) for l in ('java','cpp','c','go','php')]; print(res); assert all(ok for _, ok, _ in res), res"
 
 EXPOSE 8000
 

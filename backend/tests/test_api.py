@@ -1907,13 +1907,97 @@ class RayCompilerTests(unittest.TestCase):
 
         unsupported_bulk = self.client.post(
             "/api/packages/install-all",
-            json={"language": "cpp"},
+            json={"language": "bash"},
         )
         self.assertEqual(unsupported_bulk.status_code, 400)
 
         # Path traversal outside node_modules must return 404
         traversal = self.client.get("/api/html/vendor/../../secret.txt")
         self.assertEqual(traversal.status_code, 404)
+
+    def test_java_cpp_c_go_php_library_loading_and_runner_wiring(self) -> None:
+        from app import packages as pkg_mod
+        from app import runner as runner_mod
+        from app.languages import LANGUAGES
+
+        for lang_id, expected_pkg in (
+            ("java", "com.google.code.gson:gson"),
+            ("cpp", "nlohmann/json"),
+            ("c", "uthash"),
+            ("go", "github.com/google/uuid"),
+            ("php", "ramsey/uuid"),
+        ):
+            res = self.client.get(f"/api/packages?language={lang_id}")
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertTrue(body["supports_install"], f"{lang_id} should support install")
+            by_pkg = {item["package"]: item for item in body["packages"]}
+            self.assertIn(expected_pkg, by_pkg)
+
+        # Missing library auto-detection for Java, C++, C, Go
+        self.assertEqual(
+            pkg_mod.detect_missing_library("java", "", "Main.java:1: error: package com.google.gson does not exist"),
+            ("com.google.gson", "com.google.code.gson:gson"),
+        )
+        self.assertEqual(
+            pkg_mod.detect_missing_library("cpp", "", "main.cpp:1:10: fatal error: nlohmann/json.hpp: No such file or directory"),
+            ("nlohmann/json.hpp", "nlohmann/json"),
+        )
+        self.assertEqual(
+            pkg_mod.detect_missing_library("c", "", "main.c:1:10: fatal error: uthash.h: No such file or directory"),
+            ("uthash.h", "uthash"),
+        )
+        self.assertEqual(
+            pkg_mod.detect_missing_library("go", "main.go:4:2: package github.com/google/uuid is not in std", ""),
+            ("github.com/google/uuid", "github.com/google/uuid"),
+        )
+
+        # Verify runner classpath/include/autoload/go.mod wiring in isolated temp dirs
+        with tempfile.TemporaryDirectory() as tmp_libs, tempfile.TemporaryDirectory() as tmp_work:
+            libs_root = Path(tmp_libs)
+            workdir = Path(tmp_work)
+            java_dir = libs_root / "java"
+            cpp_dir = libs_root / "cpp"
+            go_ws = libs_root / "go" / "workspace"
+            php_dir = libs_root / "php"
+            java_dir.mkdir(parents=True)
+            cpp_dir.mkdir(parents=True)
+            go_ws.mkdir(parents=True)
+            (php_dir / "vendor").mkdir(parents=True)
+            (java_dir / "gson-2.11.0.jar").write_bytes(b"PK")
+            (go_ws / "go.mod").write_text("module ray_user_code\n\ngo 1.21\n", encoding="utf-8")
+            (php_dir / "vendor" / "autoload.php").write_text("<?php\n", encoding="utf-8")
+
+            with (
+                patch.object(runner_mod, "JAVA_LIBS_DIR", java_dir),
+                patch.object(runner_mod, "CPP_INCLUDE_DIR", cpp_dir),
+                patch.object(runner_mod, "GO_WORKSPACE_DIR", go_ws),
+                patch.object(runner_mod, "PHP_LIBS_DIR", php_dir),
+            ):
+                _j_src, j_comp, j_run = runner_mod._resolve_commands(
+                    LANGUAGES["java"], workdir, "public class Main {}"
+                )
+                self.assertIsNotNone(j_comp)
+                self.assertIn("-cp", j_comp)
+                self.assertTrue(any(str(java_dir) in part for part in j_comp))
+                self.assertIn("-cp", j_run)
+                self.assertTrue(any(str(java_dir) in part for part in j_run))
+
+                _c_src, c_comp, _c_run = runner_mod._resolve_commands(
+                    LANGUAGES["c"], workdir, "int main(void){return 0;}"
+                )
+                self.assertIsNotNone(c_comp)
+                self.assertIn(f"-I{cpp_dir}", c_comp)
+
+                _p_src, _p_comp, p_run = runner_mod._resolve_commands(
+                    LANGUAGES["php"], workdir, "<?php echo 1;"
+                )
+                self.assertIn(f"auto_prepend_file={php_dir / 'vendor' / 'autoload.php'}", p_run)
+
+                runner_mod._prepare_workdir_links("go", workdir)
+                self.assertTrue((workdir / "go.mod").is_file())
+                runner_mod._prepare_workdir_links("php", workdir)
+                self.assertTrue((workdir / "vendor").exists())
 
     def test_database_snapshot_sync_and_restore_across_container_reset(self) -> None:
         from app import db_sync

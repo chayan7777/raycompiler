@@ -314,6 +314,7 @@ def get_augmented_path() -> str:
     extra_dirs = [
         str(NODE_LIBS_DIR / "node_modules" / ".bin"),
         str(RUNTIMES_DIR / "go" / "bin"),
+        "/usr/local/go/bin",
         str(RUNTIMES_DIR / "jdk" / "Contents" / "Home" / "bin"),
         str(RUNTIMES_DIR / "cargo" / "bin"),
         str(RUNTIMES_DIR / "php"),

@@ -14,6 +14,19 @@ interface LibrariesModalProps {
   onInsertSnippet?: (snippet: string, pkgName: string) => void;
 }
 
+const CUSTOM_PLACEHOLDERS: Record<string, string> = {
+  html: "Web module or npm package (e.g. chart.js, bootstrap, gsap, alpinejs)...",
+  javascript: "npm package name (e.g. axios, zod, lodash, npm install dayjs)...",
+  typescript: "npm package name (e.g. axios, zod, lodash, npm install dayjs)...",
+  ruby: "Ruby gem name (e.g. httparty, nokogiri, gem install sinatra)...",
+  java: "Maven library or coordinate (e.g. gson, guava, org.jsoup:jsoup)...",
+  cpp: "C++ header library or GitHub owner/repo (e.g. nlohmann/json, eigen, doctest)...",
+  c: "C header library or GitHub owner/repo (e.g. uthash, stb, klib, acutest)...",
+  go: "Go module path or alias (e.g. uuid, testify, github.com/google/uuid)...",
+  php: "Composer package or alias (e.g. uuid, carbon, symfony/yaml)...",
+  python: "Package name or pip command (e.g. sympy, audioop, pip install rich)...",
+};
+
 export function LibrariesModal({
   isOpen,
   language,
@@ -160,13 +173,8 @@ export function LibrariesModal({
                 value={customPackage}
                 onChange={(e) => setCustomPackage(e.target.value)}
                 placeholder={
-                  language.id === "html"
-                    ? "Web module or npm package (e.g. chart.js, bootstrap, gsap, alpinejs)..."
-                    : language.id === "javascript" || language.id === "typescript"
-                      ? "npm package name (e.g. axios, zod, lodash, npm install dayjs)..."
-                      : language.id === "ruby"
-                        ? "Ruby gem name (e.g. httparty, nokogiri, gem install sinatra)..."
-                        : "Package name or pip command (e.g. sympy, audioop, pip install rich)..."
+                  CUSTOM_PLACEHOLDERS[language.id] ??
+                  "Enter library or package name..."
                 }
               />
               <button
@@ -198,6 +206,11 @@ export function LibrariesModal({
                 </button>
               )}
             </form>
+          )}
+          {!supportsInstall && (
+            <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+              {language.name} uses its built-in standard runtime libraries and host tools.
+            </div>
           )}
         </div>
 

@@ -24,9 +24,13 @@ import httpx
 from .config import Settings, settings
 from .languages import LANGUAGES, LanguageSpec, get_augmented_path, is_locally_available
 from .packages import (
+    CPP_INCLUDE_DIR,
     GO_LIBS_DIR,
+    GO_WORKSPACE_DIR,
+    JAVA_LIBS_DIR,
     MPL_CONFIG_DIR,
     NODE_LIBS_DIR,
+    PHP_LIBS_DIR,
     PYTHON_LIBS_DIR,
     RUBY_LIBS_DIR,
     RUNTIMES_DIR,
@@ -125,11 +129,28 @@ def _resolve_commands(
         cpp_inc = ensure_cpp_bits_header()
         compile_cmd = [compile_cmd[0], f"-I{cpp_inc}", *compile_cmd[1:]]
     if spec.id == "c" and compile_cmd:
-        compile_cmd = [*compile_cmd, "-lm", "-pthread"]
+        extra_c_flags = [f"-I{CPP_INCLUDE_DIR}"] if CPP_INCLUDE_DIR.exists() else []
+        compile_cmd = [compile_cmd[0], *extra_c_flags, *compile_cmd[1:], "-lm", "-pthread"]
+    if spec.id == "java":
+        java_cp_entries = [str(workdir)]
+        if JAVA_LIBS_DIR.exists() and any(JAVA_LIBS_DIR.glob("*.jar")):
+            java_cp_entries.append(f"{JAVA_LIBS_DIR}/*")
+        java_cp = os.pathsep.join(java_cp_entries)
+        if compile_cmd:
+            compile_cmd = [compile_cmd[0], "-cp", java_cp, *compile_cmd[1:]]
 
     run_cmd = _expand(spec.run_cmd)
     if spec.id == "python":
         run_cmd = [sys.executable, str(src_path)]
+    elif spec.id == "java":
+        java_cp_entries = [str(workdir)]
+        if JAVA_LIBS_DIR.exists() and any(JAVA_LIBS_DIR.glob("*.jar")):
+            java_cp_entries.append(f"{JAVA_LIBS_DIR}/*")
+        run_cmd = [run_cmd[0], "-cp", os.pathsep.join(java_cp_entries), classname]
+    elif spec.id == "php":
+        autoload = PHP_LIBS_DIR / "vendor" / "autoload.php"
+        if autoload.exists():
+            run_cmd = [run_cmd[0], "-d", f"auto_prepend_file={autoload}", str(src_path)]
 
     search_path = exec_path or get_augmented_path()
     if compile_cmd and not Path(compile_cmd[0]).is_absolute():
@@ -198,6 +219,7 @@ def _build_exec_env(
     if language == "go":
         GO_LIBS_DIR.mkdir(parents=True, exist_ok=True)
         env["GOPATH"] = str(GO_LIBS_DIR)
+        env["GOMODCACHE"] = str(GO_LIBS_DIR / "pkg" / "mod")
         if (RUNTIMES_DIR / "go").exists():
             env["GOROOT"] = str(RUNTIMES_DIR / "go")
     if language == "java" and (RUNTIMES_DIR / "jdk" / "Contents" / "Home").exists():
@@ -224,6 +246,29 @@ def _collect_output_images(images_dir: Path) -> list[str]:
         except OSError:
             continue
     return urls
+
+
+def _prepare_workdir_links(language: str, workdir: Path) -> None:
+    """Link or copy isolated language dependency manifests into temporary execution workdir."""
+    if language in {"javascript", "typescript"}:
+        node_modules = NODE_LIBS_DIR / "node_modules"
+        if node_modules.exists():
+            with suppress(OSError):
+                (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
+    elif language == "go":
+        go_mod = GO_WORKSPACE_DIR / "go.mod"
+        if go_mod.exists():
+            with suppress(OSError):
+                shutil.copy2(go_mod, workdir / "go.mod")
+            go_sum = GO_WORKSPACE_DIR / "go.sum"
+            if go_sum.exists():
+                with suppress(OSError):
+                    shutil.copy2(go_sum, workdir / "go.sum")
+    elif language == "php":
+        vendor_dir = PHP_LIBS_DIR / "vendor"
+        if vendor_dir.exists():
+            with suppress(OSError):
+                (workdir / "vendor").symlink_to(vendor_dir, target_is_directory=True)
 
 
 def execute_local(
@@ -287,13 +332,7 @@ def execute_local(
             theme=theme,
         )
 
-        if language in {"javascript", "typescript"}:
-            node_modules = NODE_LIBS_DIR / "node_modules"
-            if node_modules.exists():
-                try:
-                    (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
-                except OSError:
-                    pass
+        _prepare_workdir_links(language, workdir)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH")
@@ -585,11 +624,7 @@ async def execute_interactive_ws(
             images_dir if language == "python" else None,
             theme=theme,
         )
-        if language in {"javascript", "typescript"}:
-            node_modules = NODE_LIBS_DIR / "node_modules"
-            if node_modules.exists():
-                with suppress(OSError):
-                    (workdir / "node_modules").symlink_to(node_modules, target_is_directory=True)
+        _prepare_workdir_links(language, workdir)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH")

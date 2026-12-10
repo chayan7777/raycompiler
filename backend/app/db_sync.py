@@ -43,6 +43,7 @@ _b2_upload_url_cache: dict[tuple[str, str], tuple[str, str]] = {}
 _last_b2_sha1_cache: dict[tuple[str, str, str, str], str] = {}
 _last_b2_sync_monotonic: dict[tuple[str, str, str, str], float] = {}
 _b2_cooldown_until: float = 0.0
+_pg_fallback_active: bool = False
 
 
 def _pg_connect(database_url: str):
@@ -273,6 +274,46 @@ def _write_restored_db(db_path: Path, payload: bytes) -> None:
     os.replace(tmp_path, db_path)
 
 
+def _pg_clear_snapshot(url: str) -> None:
+    try:
+        with closing(_pg_connect(url)) as pg:
+            with pg.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM ray_compiler_snapshots WHERE id = %s",
+                    (SNAPSHOT_ID,),
+                )
+            pg.commit()
+    except Exception as exc:
+        logger.warning("Failed to clear Neon fallback snapshot: %s", exc)
+
+
+def _pg_write_snapshot(url: str, compressed: bytes) -> bool:
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(_pg_connect(url)) as pg:
+        with pg.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ray_compiler_snapshots (
+                    id TEXT PRIMARY KEY,
+                    payload BYTEA NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO ray_compiler_snapshots (id, payload, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    payload = EXCLUDED.payload,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (SNAPSHOT_ID, compressed, now),
+            )
+        pg.commit()
+    return True
+
+
 def restore_database_if_needed(
     db_path: Path,
     database_url: Optional[str] = None,
@@ -282,7 +323,8 @@ def restore_database_if_needed(
     b2_bucket_name: Optional[str] = None,
     b2_object_name: Optional[str] = None,
 ) -> bool:
-    """Restore the SQLite database from PostgreSQL (if configured) or Backblaze B2 on cold boot."""
+    """Restore SQLite from Neon fallback (if present) or Backblaze B2 on cold boot."""
+    global _b2_cooldown_until, _pg_fallback_active
     url = (database_url if database_url is not None else settings.database_url).strip()
     key_id, app_key, bucket, obj_name = _b2_settings(
         b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
@@ -320,8 +362,44 @@ def restore_database_if_needed(
                         )
                         row = cur.fetchone()
                     if row and row[0]:
-                        _write_restored_db(db_path, bytes(row[0]))
+                        fallback_bytes = bytes(row[0])
+                        _write_restored_db(db_path, fallback_bytes)
                         _restored_paths.add(resolved)
+                        if has_b2:
+                            _pg_fallback_active = True
+                            if time.monotonic() >= _b2_cooldown_until:
+                                try:
+                                    if _b2_upload_snapshot(
+                                        fallback_bytes, key_id, app_key, bucket, obj_name
+                                    ):
+                                        b2_hash_key = (
+                                            str(resolved),
+                                            key_id,
+                                            bucket,
+                                            obj_name,
+                                        )
+                                        _last_b2_sha1_cache[b2_hash_key] = hashlib.sha1(
+                                            fallback_bytes
+                                        ).hexdigest()
+                                        _last_b2_sync_monotonic[b2_hash_key] = (
+                                            time.monotonic()
+                                        )
+                                        _pg_clear_snapshot(url)
+                                        _pg_fallback_active = False
+                                except httpx.HTTPStatusError as exc:
+                                    if exc.response.status_code == 403:
+                                        _b2_cooldown_until = (
+                                            time.monotonic() + _B2_CAP_COOLDOWN_SECONDS
+                                        )
+                                    logger.warning(
+                                        "Failed to reconcile fallback snapshot to Backblaze B2: %s",
+                                        exc,
+                                    )
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed to reconcile fallback snapshot to Backblaze B2: %s",
+                                        exc,
+                                    )
                         return True
             except Exception as exc:
                 pg_error = True
@@ -353,8 +431,8 @@ def sync_database_snapshot(
     b2_object_name: Optional[str] = None,
     respect_b2_interval: bool = False,
 ) -> bool:
-    """Upload a consistent compressed SQLite snapshot to Backblaze B2 and/or PostgreSQL."""
-    global _b2_cooldown_until
+    """Save snapshot to Backblaze B2 primarily; fail over to Neon/Postgres only if B2 hits a limit."""
+    global _b2_cooldown_until, _pg_fallback_active
     url = (database_url if database_url is not None else settings.database_url).strip()
     key_id, app_key, bucket, obj_name = _b2_settings(
         b2_key_id, b2_application_key, b2_bucket_name, b2_object_name
@@ -367,63 +445,69 @@ def sync_database_snapshot(
     if not compressed:
         return False
 
-    synced_any = False
     if has_b2:
         now_mono = time.monotonic()
         b2_hash_key = (str(db_path.resolve()), key_id, bucket, obj_name)
         payload_sha1 = hashlib.sha1(compressed).hexdigest()
+        if _last_b2_sha1_cache.get(b2_hash_key) == payload_sha1:
+            return True
+
+        in_cooldown = now_mono < _b2_cooldown_until
         last_sync_at = _last_b2_sync_monotonic.get(b2_hash_key, 0.0)
-        in_cooldown = respect_b2_interval and now_mono < _b2_cooldown_until
         too_soon = (
             respect_b2_interval
+            and not in_cooldown
             and last_sync_at > 0.0
             and (now_mono - last_sync_at) < _B2_BACKGROUND_INTERVAL_SECONDS
         )
-        if _last_b2_sha1_cache.get(b2_hash_key) == payload_sha1:
-            synced_any = True
-        elif not in_cooldown and not too_soon:
+        if too_soon:
+            remaining = _B2_BACKGROUND_INTERVAL_SECONDS - (now_mono - last_sync_at)
+            time.sleep(max(0.1, remaining))
+            compressed = _export_sqlite_snapshot_bytes(db_path)
+            if not compressed:
+                return False
+            payload_sha1 = hashlib.sha1(compressed).hexdigest()
+            if _last_b2_sha1_cache.get(b2_hash_key) == payload_sha1:
+                return True
+
+        b2_failed = in_cooldown
+        if not in_cooldown:
             try:
                 if _b2_upload_snapshot(compressed, key_id, app_key, bucket, obj_name):
                     _last_b2_sha1_cache[b2_hash_key] = payload_sha1
                     _last_b2_sync_monotonic[b2_hash_key] = time.monotonic()
-                    synced_any = True
+                    if _pg_fallback_active and url:
+                        _pg_clear_snapshot(url)
+                        _pg_fallback_active = False
+                    return True
+                b2_failed = True
             except httpx.HTTPStatusError as exc:
+                b2_failed = True
                 if exc.response.status_code == 403:
                     _b2_cooldown_until = time.monotonic() + _B2_CAP_COOLDOWN_SECONDS
                 logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
             except Exception as exc:
+                b2_failed = True
                 logger.warning("Failed to sync SQLite snapshot to Backblaze B2: %s", exc)
 
+        # Backblaze hit a cap or failed: automatically fail over to Neon (DATABASE_URL)
+        if b2_failed and url:
+            try:
+                _pg_write_snapshot(url, compressed)
+                _pg_fallback_active = True
+                return True
+            except Exception as exc:
+                logger.warning("Failed to fail over SQLite snapshot to DATABASE_URL: %s", exc)
+        return False
+
+    # DATABASE_URL-only mode (no Backblaze B2 configured)
     if url:
-        now = datetime.now(timezone.utc).isoformat()
         try:
-            with closing(_pg_connect(url)) as pg:
-                with pg.cursor() as cur:
-                    cur.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS ray_compiler_snapshots (
-                            id TEXT PRIMARY KEY,
-                            payload BYTEA NOT NULL,
-                            updated_at TEXT NOT NULL
-                        )
-                        """
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO ray_compiler_snapshots (id, payload, updated_at)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT (id) DO UPDATE SET
-                            payload = EXCLUDED.payload,
-                            updated_at = EXCLUDED.updated_at
-                        """,
-                        (SNAPSHOT_ID, compressed, now),
-                    )
-                pg.commit()
-            synced_any = True
+            return _pg_write_snapshot(url, compressed)
         except Exception as exc:
             logger.warning("Failed to sync SQLite snapshot to DATABASE_URL: %s", exc)
 
-    return synced_any
+    return False
 
 
 def _run_sync_loop(db_path: Path) -> None:

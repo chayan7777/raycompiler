@@ -2134,6 +2134,181 @@ class RayCompilerTests(unittest.TestCase):
             api_ok = self.client.get("/api/health")
             self.assertEqual(api_ok.status_code, 200)
 
+    def test_b2_primary_failover_to_neon_on_cap_and_reconcile(self) -> None:
+        import httpx
+        from app import db_sync
+
+        db_sync._b2_auth_cache.clear()
+        db_sync._b2_upload_url_cache.clear()
+        db_sync._last_b2_sha1_cache.clear()
+        db_sync._last_b2_sync_monotonic.clear()
+        db_sync._b2_cooldown_until = 0.0
+        db_sync._pg_fallback_active = False
+
+        pg_rows: dict[str, bytes] = {}
+        b2_objects: dict[str, bytes] = {}
+        b2_capped = {"flag": False}
+
+        class FakePgCursor:
+            def __init__(self) -> None:
+                self._res = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql: str, params=None):
+                norm = " ".join(sql.split()).lower()
+                if "insert into ray_compiler_snapshots" in norm and params:
+                    pg_rows[params[0]] = bytes(params[1])
+                elif "select payload from ray_compiler_snapshots" in norm and params:
+                    val = pg_rows.get(params[0])
+                    self._res = (val,) if val is not None else None
+                elif "delete from ray_compiler_snapshots" in norm and params:
+                    pg_rows.pop(params[0], None)
+
+            def fetchone(self):
+                return self._res
+
+        class FakePgConn:
+            def cursor(self):
+                return FakePgCursor()
+
+            def commit(self):
+                return None
+
+            def close(self):
+                return None
+
+        class FakeB2Resp:
+            def __init__(self, status_code: int, json_data=None, content: bytes = b"") -> None:
+                self.status_code = status_code
+                self._json_data = json_data
+                self.content = content
+
+            def json(self):
+                return self._json_data
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    req = httpx.Request("POST", "https://api.b2.example/test")
+                    resp = httpx.Response(self.status_code, request=req)
+                    raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=req, response=resp)
+
+        class FakeB2Client:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url: str, **_kwargs):
+                if b2_capped["flag"]:
+                    return FakeB2Resp(403)
+                if url.endswith("/b2_authorize_account"):
+                    return FakeB2Resp(
+                        200,
+                        {
+                            "accountId": "acc-1",
+                            "authorizationToken": "tok-1",
+                            "apiInfo": {
+                                "storageApi": {
+                                    "apiUrl": "https://api.b2.example",
+                                    "downloadUrl": "https://dl.b2.example",
+                                    "allowed": {"bucketId": "b-1"},
+                                }
+                            },
+                        },
+                    )
+                if url.endswith("/b2_get_upload_url"):
+                    return FakeB2Resp(
+                        200,
+                        {"uploadUrl": "https://up.b2.example/u1", "authorizationToken": "utok"},
+                    )
+                if "/file/b2bucket/" in url:
+                    obj = url.split("/file/b2bucket/", 1)[1]
+                    if obj not in b2_objects:
+                        return FakeB2Resp(404)
+                    return FakeB2Resp(200, content=b2_objects[obj])
+                return FakeB2Resp(404)
+
+            def post(self, url: str, headers=None, content: bytes = b"", **_kwargs):
+                if b2_capped["flag"]:
+                    return FakeB2Resp(403)
+                if url == "https://up.b2.example/u1":
+                    assert headers is not None
+                    b2_objects[headers["X-Bz-File-Name"]] = bytes(content)
+                    return FakeB2Resp(200, {"ok": True})
+                return FakeB2Resp(404)
+
+        prof, _ = database.create_profile(
+            name="Primary B2 User",
+            username="b2primary",
+            passkey="pass1234",
+            email="b2p@example.com",
+            db_path=self.test_db,
+        )
+        fake_pg = "postgresql://neon:pass@ep.neon.tech/neondb"
+        with patch.object(db_sync, "_pg_connect", side_effect=lambda _u: FakePgConn()), patch.object(
+            db_sync, "_b2_http_client", side_effect=lambda: FakeB2Client()
+        ):
+            # 1) Normal state: writes ONLY to Backblaze B2, keeping Neon empty
+            ok1 = db_sync.sync_database_snapshot(
+                self.test_db,
+                database_url=fake_pg,
+                b2_key_id="k1",
+                b2_application_key="s1",
+                b2_bucket_name="b2bucket",
+                b2_object_name="snap.zlib",
+            )
+            self.assertTrue(ok1)
+            self.assertIn("snap.zlib", b2_objects)
+            self.assertEqual(pg_rows, {})
+
+            # 2) Backblaze hits 403 daily cap -> automatically fails over to Neon!
+            b2_capped["flag"] = True
+            database.create_project(
+                title="Saved During B2 Cap",
+                language="python",
+                code="print('SAFE_IN_NEON')",
+                owner_id=prof["id"],
+                db_path=self.test_db,
+            )
+            ok2 = db_sync.sync_database_snapshot(
+                self.test_db,
+                database_url=fake_pg,
+                b2_key_id="k1",
+                b2_application_key="s1",
+                b2_bucket_name="b2bucket",
+                b2_object_name="snap.zlib",
+            )
+            self.assertTrue(ok2)
+            self.assertIn("primary", pg_rows)
+            self.assertGreater(db_sync._b2_cooldown_until, 0.0)
+
+            # 3) Cold boot after Backblaze reset reconciles latest snapshot from Neon back to B2 & clears Neon!
+            self.test_db.unlink()
+            b2_capped["flag"] = False
+            db_sync._b2_cooldown_until = 0.0
+            restored = db_sync.restore_database_if_needed(
+                self.test_db,
+                database_url=fake_pg,
+                force=True,
+                b2_key_id="k1",
+                b2_application_key="s1",
+                b2_bucket_name="b2bucket",
+                b2_object_name="snap.zlib",
+            )
+            self.assertTrue(restored)
+            self.assertEqual(pg_rows, {})
+
+        database.init_db(self.test_db)
+        restored_projects = database.list_projects(owner_id=prof["id"], db_path=self.test_db)
+        self.assertEqual(len(restored_projects), 1)
+        self.assertEqual(restored_projects[0]["code"], "print('SAFE_IN_NEON')")
+
 
 if __name__ == "__main__":
     unittest.main()

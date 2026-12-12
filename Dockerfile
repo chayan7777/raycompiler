@@ -56,7 +56,9 @@ RUN pip install --no-cache-dir --prefer-binary \
       --extra-index-url https://download.pytorch.org/whl/cpu \
       torch \
     && mkdir -p /usr/local/share/nltk_data \
-    && python -m nltk.downloader -d /usr/local/share/nltk_data punkt punkt_tab
+    && python -m nltk.downloader -d /usr/local/share/nltk_data \
+      punkt punkt_tab vader_lexicon stopwords wordnet omw-1.4 \
+      averaged_perceptron_tagger averaged_perceptron_tagger_eng words names
 
 # Pre-load curated Node JS/TS + HTML web libraries/modules into backend/.user_libs/node
 RUN mkdir -p /app/backend/.user_libs/node /app/backend/.user_libs/ruby \

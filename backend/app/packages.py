@@ -30,7 +30,31 @@ GO_WORKSPACE_DIR = GO_LIBS_DIR / "workspace"
 PHP_LIBS_DIR = USER_LIBS_DIR / "php"
 RUNTIMES_DIR = USER_LIBS_DIR / "runtimes"
 CPP_INCLUDE_DIR = USER_LIBS_DIR / "cpp"
+NLTK_DATA_DIR = USER_LIBS_DIR / "nltk_data"
+SYSTEM_NLTK_DIR = Path("/usr/local/share/nltk_data")
 MPL_CONFIG_DIR = USER_LIBS_DIR / "mplconfig"
+
+NLTK_CORPORA_ALIASES: dict[str, str] = {
+    "vader_lexicon": "vader_lexicon",
+    "vander_lexicon": "vader_lexicon",
+    "vader": "vader_lexicon",
+    "vander": "vader_lexicon",
+    "stopwords": "stopwords",
+    "wordnet": "wordnet",
+    "omw-1.4": "omw-1.4",
+    "punkt": "punkt",
+    "punkt_tab": "punkt_tab",
+    "averaged_perceptron_tagger": "averaged_perceptron_tagger",
+    "averaged_perceptron_tagger_eng": "averaged_perceptron_tagger_eng",
+    "maxent_ne_chunker": "maxent_ne_chunker",
+    "maxent_ne_chunker_tab": "maxent_ne_chunker_tab",
+    "words": "words",
+    "names": "names",
+    "brown": "brown",
+    "movie_reviews": "movie_reviews",
+    "reuters": "reuters",
+    "gutenberg": "gutenberg",
+}
 
 PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._:/@=\[\]<>!~,+-]{0,127}$")
 SINGLE_SPEC_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._:/@=\[\]<>!~,+-]{0,99}$")
@@ -165,13 +189,22 @@ def _parse_requested_packages(raw: str) -> list[str]:
         text,
         flags=re.IGNORECASE,
     ).strip()
-    m_from = re.match(r"^from\s+([A-Za-z0-9_.]+)\s+import\b", text)
-    if m_from:
-        text = m_from.group(1)
+    m_nltk = re.match(
+        r"^nltk\.download\s*\(\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*\)$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_nltk:
+        corp = m_nltk.group(1).strip()
+        text = f"nltk:{NLTK_CORPORA_ALIASES.get(corp.lower(), corp)}"
     else:
-        m_imp = re.match(r"^import\s+([A-Za-z0-9_.*,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?;?$", text)
-        if m_imp:
-            text = m_imp.group(1)
+        m_from = re.match(r"^from\s+([A-Za-z0-9_.]+)\s+import\b", text)
+        if m_from:
+            text = m_from.group(1)
+        else:
+            m_imp = re.match(r"^import\s+([A-Za-z0-9_.*,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?;?$", text)
+            if m_imp:
+                text = m_imp.group(1)
 
     tokens = [
         tok.strip().strip("\"'`;")
@@ -228,6 +261,11 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
         LibraryEntry("sqlalchemy", "sqlalchemy", "Database", "SQL toolkit and Object-Relational Mapper"),
         LibraryEntry("cryptography", "cryptography", "Security", "Symmetric/asymmetric encryption and primitives"),
         LibraryEntry("pydantic", "pydantic", "Data Formats", "Runtime data validation using Python type hints"),
+        LibraryEntry("vader_lexicon (NLTK Sentiment)", "nltk:vader_lexicon", "Data & Corpora", "VADER sentiment lexicon data file for SentimentIntensityAnalyzer"),
+        LibraryEntry("stopwords (NLTK Corpora)", "nltk:stopwords", "Data & Corpora", "Multi-language stopword lists for NLP pipelines"),
+        LibraryEntry("wordnet (NLTK Lexical DB)", "nltk:wordnet", "Data & Corpora", "English WordNet synonyms & lemmatization dataset"),
+        LibraryEntry("averaged_perceptron_tagger (POS)", "nltk:averaged_perceptron_tagger_eng", "Data & Corpora", "Pre-trained Part-of-Speech tagger model data"),
+        LibraryEntry("words / names (NLTK Lexicons)", "nltk:words", "Data & Corpora", "English dictionary word & name corpora"),
     ],
     "javascript": [
         LibraryEntry("fs / path / crypto / http", "node:fs", "Node Built-in", "Core Node.js filesystem, crypto, and HTTP APIs", builtin=True),
@@ -601,6 +639,29 @@ def _installed_python_packages() -> set[str]:
     return names
 
 
+def _installed_nltk_corpora() -> set[str]:
+    """Return names of downloaded NLTK corpora/data files across local and system directories."""
+    roots: list[Path] = [NLTK_DATA_DIR, SYSTEM_NLTK_DIR, Path.home() / "nltk_data"]
+    env_nltk = os.environ.get("NLTK_DATA", "")
+    for raw in env_nltk.split(os.pathsep):
+        if raw.strip():
+            roots.append(Path(raw.strip()))
+    found: set[str] = set()
+    subdirs = ("sentiment", "corpora", "tokenizers", "taggers", "chunkers", "stemmers", "misc")
+    for root in roots:
+        if not root.exists():
+            continue
+        for sub in subdirs:
+            sub_dir = root / sub
+            if not sub_dir.is_dir():
+                continue
+            for item in sub_dir.iterdir():
+                stem = item.name[:-4] if item.name.endswith(".zip") else item.name
+                if stem and not stem.startswith("."):
+                    found.add(stem.lower())
+    return found
+
+
 def _installed_node_packages() -> set[str]:
     """Return installed npm package names inside USER_LIBS_DIR/node/node_modules."""
     nm = NODE_LIBS_DIR / "node_modules"
@@ -918,6 +979,7 @@ def list_packages(language: str) -> dict:
     """Return catalog entries + any extra user-installed packages for a language."""
     entries = LIBRARY_CATALOG.get(language, [])
     installed_python = _installed_python_packages() if language == "python" else set()
+    installed_nltk = _installed_nltk_corpora() if language == "python" else set()
     installed_node = _installed_node_packages() if language in {"javascript", "typescript", "html"} else set()
     installed_ruby = _installed_ruby_packages() if language == "ruby" else set()
     installed_java = _installed_java_packages() if language == "java" else set()
@@ -933,7 +995,11 @@ def list_packages(language: str) -> dict:
         if entry.builtin:
             is_installed = True
         elif language == "python":
-            is_installed = norm in installed_python
+            if entry.package.startswith("nltk:"):
+                corp = entry.package.split(":", 1)[1].lower()
+                is_installed = corp in installed_nltk
+            else:
+                is_installed = norm in installed_python
         elif language in {"javascript", "typescript", "html"}:
             is_installed = entry.package in installed_node
         elif language == "ruby":
@@ -1117,6 +1183,16 @@ def detect_missing_library(
             if SINGLE_SPEC_RE.match(pkg):
                 return mod, pkg
 
+        m_nltk = re.search(r"Resource\s+([A-Za-z0-9_.-]+)\s+not found", combined)
+        if m_nltk:
+            raw_res = m_nltk.group(1).strip()
+            corp = NLTK_CORPORA_ALIASES.get(raw_res.lower(), raw_res)
+            if SINGLE_SPEC_RE.match(corp):
+                return corp, f"nltk:{corp}"
+
+        if "MissingCorpusError" in combined or "textblob.download_corpora" in combined:
+            return "textblob_corpora", "nltk:punkt_tab"
+
     if language in {"javascript", "typescript"}:
         m = re.search(
             r"(?:Cannot find module|Cannot find package)\s+['\"]([^'\"]+)['\"]",
@@ -1220,13 +1296,24 @@ def _summarize_installer_error(raw_output: str, pkg_label: str) -> str:
     return summary[:320]
 
 
-def _resolve_python_targets(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Separate built-in stdlib modules from external PyPI packages."""
+def _resolve_python_targets(tokens: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Separate built-in stdlib modules, NLTK corpora data files, and external PyPI packages."""
     builtins_found: list[str] = []
+    nltk_corpora: list[str] = []
     pypi_targets: list[str] = []
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
 
     for tok in tokens:
+        low = tok.lower()
+        if low.startswith("nltk:"):
+            raw_corp = tok.split(":", 1)[1].strip()
+            if raw_corp:
+                nltk_corpora.append(NLTK_CORPORA_ALIASES.get(raw_corp.lower(), raw_corp))
+            continue
+        if low in NLTK_CORPORA_ALIASES:
+            nltk_corpora.append(NLTK_CORPORA_ALIASES[low])
+            continue
+
         base = re.split(r"[<>=!~;\[]", tok, maxsplit=1)[0].strip()
         # Only check exact stdlib match if NOT mapped to a backport (e.g. audioop -> audioop-lts)
         mapped = PYTHON_IMPORT_TO_PYPI.get(
@@ -1242,7 +1329,7 @@ def _resolve_python_targets(tokens: list[str]) -> tuple[list[str], list[str]]:
             builtins_found.append(base)
         else:
             pypi_targets.append(tok)
-    return builtins_found, pypi_targets
+    return builtins_found, nltk_corpora, pypi_targets
 
 
 def install_package_local(language: str, package: str) -> tuple[bool, str]:
@@ -1258,60 +1345,93 @@ def install_package_local(language: str, package: str) -> tuple[bool, str]:
     env["PATH"] = exec_path
 
     if language == "python":
-        builtins_found, pypi_targets = _resolve_python_targets(tokens)
-        if not pypi_targets:
+        builtins_found, nltk_corpora, pypi_targets = _resolve_python_targets(tokens)
+        if nltk_corpora and "nltk" not in _installed_python_packages():
+            pypi_targets = ["nltk", *pypi_targets]
+
+        loaded_parts: list[str] = []
+        if pypi_targets:
+            PYTHON_LIBS_DIR.mkdir(parents=True, exist_ok=True)
+            base_cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-warn-script-location",
+                "--upgrade",
+                "--prefer-binary",
+                "--target",
+                str(PYTHON_LIBS_DIR),
+            ]
+            try:
+                proc = subprocess.run(
+                    [*base_cmd, *pypi_targets],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=240,
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"Timed out while downloading '{', '.join(pypi_targets)}'."
+
+            if proc.returncode != 0:
+                fallback_targets = [
+                    PYTHON_WHEEL_FALLBACKS.get(t.lower(), t) for t in pypi_targets
+                ]
+                if fallback_targets != pypi_targets:
+                    try:
+                        retry_proc = subprocess.run(
+                            [*base_cmd, *fallback_targets],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=240,
+                        )
+                        if retry_proc.returncode == 0:
+                            pypi_targets = fallback_targets
+                        else:
+                            return False, _summarize_installer_error(
+                                f"{retry_proc.stderr}\n{retry_proc.stdout}", ", ".join(pypi_targets)
+                            )
+                    except subprocess.TimeoutExpired:
+                        return False, f"Timed out while downloading '{', '.join(pypi_targets)}'."
+                else:
+                    return False, _summarize_installer_error(
+                        f"{proc.stderr}\n{proc.stdout}", ", ".join(pypi_targets)
+                    )
+            loaded_parts.extend(pypi_targets)
+
+        if nltk_corpora:
+            NLTK_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            dl_env = env.copy()
+            existing_py = dl_env.get("PYTHONPATH", "")
+            dl_env["PYTHONPATH"] = (
+                f"{PYTHON_LIBS_DIR}{os.pathsep}{existing_py}" if existing_py else str(PYTHON_LIBS_DIR)
+            )
+            try:
+                dl_proc = subprocess.run(
+                    [sys.executable, "-m", "nltk.downloader", "-q", "-d", str(NLTK_DATA_DIR), *nltk_corpora],
+                    env=dl_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"Timed out while downloading NLTK data '{', '.join(nltk_corpora)}'."
+            if dl_proc.returncode != 0:
+                return False, _summarize_installer_error(
+                    f"{dl_proc.stderr}\n{dl_proc.stdout}", ", ".join(nltk_corpora)
+                )
+            loaded_parts.extend(f"nltk:{c}" for c in nltk_corpora)
+
+        if not loaded_parts and builtins_found:
             joined = ", ".join(builtins_found)
             return True, f"'{joined}' is already built into Python."
 
-        PYTHON_LIBS_DIR.mkdir(parents=True, exist_ok=True)
-        base_cmd = [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--no-input",
-            "--no-warn-script-location",
-            "--upgrade",
-            "--prefer-binary",
-            "--target",
-            str(PYTHON_LIBS_DIR),
-        ]
-        try:
-            proc = subprocess.run(
-                [*base_cmd, *pypi_targets],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=240,
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"Timed out while downloading '{', '.join(pypi_targets)}'."
-
-        if proc.returncode != 0:
-            # Retry with known prebuilt drop-in binary wheel alternatives (e.g. pygame -> pygame-ce)
-            fallback_targets = [
-                PYTHON_WHEEL_FALLBACKS.get(t.lower(), t) for t in pypi_targets
-            ]
-            if fallback_targets != pypi_targets:
-                try:
-                    retry_proc = subprocess.run(
-                        [*base_cmd, *fallback_targets],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=240,
-                    )
-                    if retry_proc.returncode == 0:
-                        loaded = ", ".join(fallback_targets)
-                        return True, f"Loaded '{loaded}' successfully."
-                except subprocess.TimeoutExpired:
-                    pass
-            return False, _summarize_installer_error(
-                f"{proc.stderr}\n{proc.stdout}", ", ".join(pypi_targets)
-            )
-
-        loaded_parts = pypi_targets + ([f"{b} (built-in)" for b in builtins_found] if builtins_found else [])
+        if builtins_found:
+            loaded_parts.extend(f"{b} (built-in)" for b in builtins_found)
         return True, f"Loaded '{', '.join(loaded_parts)}' successfully."
 
     if language in {"javascript", "typescript", "html"}:

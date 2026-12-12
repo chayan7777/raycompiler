@@ -2100,6 +2100,84 @@ class RayCompilerTests(unittest.TestCase):
             self.assertEqual(auto_body["stdout"], "AUTO_OK\n")
             self.assertEqual(auto_body["auto_installed_packages"], ["fake-pkg"])
 
+    def test_data_files_and_nltk_vader_lexicon_support(self) -> None:
+        import base64
+        from app import packages as pkg_mod
+
+        # 1. NLTK vader_lexicon & vander_lexicon typo alias detection + catalog presence
+        self.assertEqual(
+            pkg_mod.detect_missing_library("python", "LookupError: Resource vader_lexicon not found.", ""),
+            ("vader_lexicon", "nltk:vader_lexicon"),
+        )
+        self.assertEqual(
+            pkg_mod.detect_missing_library("python", "LookupError: Resource vander_lexicon not found.", ""),
+            ("vader_lexicon", "nltk:vader_lexicon"),
+        )
+        cat = self.client.get("/api/packages?language=python").json()
+        by_pkg = {p["package"]: p for p in cat["packages"]}
+        self.assertIn("nltk:vader_lexicon", by_pkg)
+        if pkg_mod._installed_nltk_corpora():
+            self.assertTrue(by_pkg["nltk:vader_lexicon"]["installed"])
+
+        # 2. Live VADER SentimentIntensityAnalyzer run if nltk & vader_lexicon present locally
+        if self._has_python_lib("nltk") and "vader_lexicon" in pkg_mod._installed_nltk_corpora():
+            vader_res = self.client.post(
+                "/api/execute",
+                json={
+                    "language": "python",
+                    "code": (
+                        "from nltk.sentiment.vader import SentimentIntensityAnalyzer\n"
+                        "sia = SentimentIntensityAnalyzer()\n"
+                        "score = sia.polarity_scores('Ray Compiler is amazing and fast!')\n"
+                        "print('VADER_OK', score['compound'] > 0)\n"
+                    ),
+                },
+            )
+            self.assertEqual(vader_res.status_code, 200, vader_res.text)
+            self.assertEqual(vader_res.json()["status"], "success", vader_res.json())
+            self.assertIn("VADER_OK True", vader_res.json()["stdout"])
+
+        # 3. Auxiliary workspace data_files (text, nested subdir, base64, traversal ignored)
+        b64_payload = "data:text/plain;base64," + base64.b64encode(b"lexicon-token-ok").decode("ascii")
+        py_files_res = self.client.post(
+            "/api/execute",
+            json={
+                "language": "python",
+                "code": (
+                    "import json, os\n"
+                    "rows = open('scores.csv').read().strip().splitlines()\n"
+                    "cfg = json.load(open('data/config.json'))\n"
+                    "bin_txt = open('vader.txt').read()\n"
+                    "print('FILES_OK', len(rows), cfg['mode'], bin_txt, os.path.exists('../escaped.txt'))\n"
+                ),
+                "data_files": [
+                    {"name": "scores.csv", "content": "name,score\nray,100\n"},
+                    {"name": "data/config.json", "content": '{"mode": "corpus"}'},
+                    {"name": "vader.txt", "content": b64_payload},
+                    {"name": "../escaped.txt", "content": "nope"},
+                ],
+            },
+        )
+        self.assertEqual(py_files_res.status_code, 200, py_files_res.text)
+        self.assertEqual(py_files_res.json()["status"], "success", py_files_res.json())
+        self.assertIn("FILES_OK 2 corpus lexicon-token-ok False", py_files_res.json()["stdout"])
+
+        # 4. Data files persist on saved projects
+        saved = self.client.post(
+            "/api/projects",
+            json={
+                "title": "Dataset Project",
+                "language": "python",
+                "code": "print(open('notes.txt').read())",
+                "data_files": [{"name": "notes.txt", "content": "saved-corpus"}],
+            },
+        )
+        self.assertEqual(saved.status_code, 201, saved.text)
+        proj = saved.json()["project"]
+        self.assertEqual(proj["data_files"], [{"name": "notes.txt", "content": "saved-corpus"}])
+        fetched = self.client.get(f"/api/projects/{proj['id']}").json()["project"]
+        self.assertEqual(fetched["data_files"], [{"name": "notes.txt", "content": "saved-corpus"}])
+
     def test_database_snapshot_sync_and_restore_across_container_reset(self) -> None:
         from app import db_sync
 

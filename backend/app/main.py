@@ -103,6 +103,13 @@ app.add_middleware(
 )
 
 
+class DataFileItem(BaseModel):
+    """Auxiliary data file available in the execution working directory."""
+
+    name: str = Field(..., min_length=1, max_length=160)
+    content: str = Field(default="", max_length=1_500_000)
+
+
 class ExecuteRequest(BaseModel):
     """Payload for executing source code."""
 
@@ -113,6 +120,7 @@ class ExecuteRequest(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None, ge=5, le=240)
     auto_install: bool = False
     args: list[str] = Field(default_factory=list, max_length=32)
+    data_files: list[DataFileItem] = Field(default_factory=list, max_length=25)
 
 
 class ExecuteResponse(BaseModel):
@@ -166,6 +174,7 @@ class ProjectCreate(BaseModel):
     last_status: str = Field(default="idle", max_length=32)
     visibility: str = Field(default="private", max_length=16)
     public_access: str = Field(default="view", max_length=16)
+    data_files: list[DataFileItem] = Field(default_factory=list, max_length=25)
 
 
 class ProjectUpdate(BaseModel):
@@ -179,6 +188,7 @@ class ProjectUpdate(BaseModel):
     last_status: Optional[str] = Field(default=None, max_length=32)
     visibility: Optional[str] = Field(default=None, max_length=16)
     public_access: Optional[str] = Field(default=None, max_length=16)
+    data_files: Optional[list[DataFileItem]] = Field(default=None, max_length=25)
 
 
 class ProfileCreate(BaseModel):
@@ -472,6 +482,7 @@ async def run_code(payload: ExecuteRequest) -> ExecuteResponse:
         timeout_seconds=payload.timeout_seconds,
         auto_install=payload.auto_install,
         args=payload.args,
+        data_files=[f.model_dump() for f in payload.data_files],
     )
     return ExecuteResponse(
         status=result.status,
@@ -503,6 +514,8 @@ async def stream_run_code(websocket: WebSocket) -> None:
         auto_install = bool(init_msg.get("auto_install", False))
         raw_args = init_msg.get("args")
         req_args = [str(a) for a in raw_args][:32] if isinstance(raw_args, list) else None
+        raw_files = init_msg.get("data_files")
+        req_files = raw_files[:25] if isinstance(raw_files, list) else None
         await execute_interactive_ws(
             websocket,
             language,
@@ -512,6 +525,7 @@ async def stream_run_code(websocket: WebSocket) -> None:
             timeout_seconds=req_timeout,
             auto_install=auto_install,
             args=req_args,
+            data_files=req_files,
         )
     except WebSocketDisconnect:
         return
@@ -648,6 +662,7 @@ async def create_new_project(payload: ProjectCreate, request: Request) -> dict:
         owner_id=active["id"] if active else None,
         visibility=payload.visibility,
         public_access=payload.public_access,
+        data_files=[f.model_dump() for f in payload.data_files],
     )
     return {"project": project}
 
@@ -703,6 +718,7 @@ async def update_existing_project(project_id: str, payload: ProjectUpdate, reque
         last_status=payload.last_status,
         visibility=payload.visibility,
         public_access=payload.public_access,
+        data_files=[f.model_dump() for f in payload.data_files] if payload.data_files is not None else None,
         viewer_id=existing.get("owner_id") if admin_ok else editor_id,
     )
     return {"project": project}

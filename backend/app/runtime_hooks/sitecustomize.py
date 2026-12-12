@@ -629,6 +629,14 @@ if _IMAGE_DIR_RAW:
             or "plotly.basedatatypes" in sys.modules
         ):
             _attach_visual_hooks()
+        if name == "nltk" or name.startswith("nltk."):
+            nltk_mod = sys.modules.get("nltk")
+            data_mod = getattr(nltk_mod, "data", None)
+            if data_mod is not None and hasattr(data_mod, "path"):
+                for raw_dir in os.environ.get("RAY_NLTK_DATA_DIRS", "").split(os.pathsep):
+                    clean_dir = raw_dir.strip()
+                    if clean_dir and clean_dir not in data_mod.path:
+                        data_mod.path.insert(0, clean_dir)
         return mod
 
     builtins.__import__ = _ray_import

@@ -24,7 +24,7 @@ const CUSTOM_PLACEHOLDERS: Record<string, string> = {
   c: "C header library or GitHub owner/repo (e.g. uthash, stb, klib, acutest)...",
   go: "Go module path or alias (e.g. uuid, testify, github.com/google/uuid)...",
   php: "Composer package or alias (e.g. uuid, carbon, symfony/yaml)...",
-  python: "Package name or pip command (e.g. sympy, audioop, pip install rich)...",
+  python: "Package or corpus name (e.g. sympy, vader_lexicon, stopwords, pip install rich)...",
 };
 
 export function LibrariesModal({

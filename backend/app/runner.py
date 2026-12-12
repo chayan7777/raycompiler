@@ -30,10 +30,12 @@ from .packages import (
     JAVA_LIBS_DIR,
     MPL_CONFIG_DIR,
     NODE_LIBS_DIR,
+    NLTK_DATA_DIR,
     PHP_LIBS_DIR,
     PYTHON_LIBS_DIR,
     RUBY_LIBS_DIR,
     RUNTIMES_DIR,
+    SYSTEM_NLTK_DIR,
     USER_LIBS_DIR,
     detect_missing_library,
     ensure_cpp_bits_header,
@@ -271,9 +273,14 @@ def _build_exec_env(
         env["RAY_THEME"] = "light" if theme == "light" else "dark"
         MPL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         env["MPLCONFIGDIR"] = str(MPL_CONFIG_DIR)
-        nltk_dir = USER_LIBS_DIR / "nltk_data"
-        if nltk_dir.exists() and "NLTK_DATA" not in env:
-            env["NLTK_DATA"] = str(nltk_dir)
+        nltk_dirs = [str(p) for p in (NLTK_DATA_DIR, SYSTEM_NLTK_DIR) if p.exists()]
+        existing_nltk = env.get("NLTK_DATA", "").strip()
+        if existing_nltk and existing_nltk not in nltk_dirs:
+            nltk_dirs.append(existing_nltk)
+        if nltk_dirs:
+            env["RAY_NLTK_DATA_DIRS"] = os.pathsep.join(nltk_dirs)
+            if "NLTK_DATA" not in env:
+                env["NLTK_DATA"] = nltk_dirs[0]
         try:
             import certifi
 
@@ -368,6 +375,47 @@ def _prepare_workdir_links(language: str, workdir: Path, code: str = "") -> None
                 (workdir / "vendor").symlink_to(vendor_dir, target_is_directory=True)
 
 
+def _write_data_files(
+    workdir: Path,
+    data_files: Optional[list[dict[str, str]]],
+    reserved_names: Optional[set[str]] = None,
+) -> None:
+    """Write uploaded or workspace-created data files safely into temporary execution workdir."""
+    if not data_files:
+        return
+    reserved = reserved_names or set()
+    root = workdir.resolve()
+    total_bytes = 0
+    max_total_bytes = 4 * 1024 * 1024
+    for entry in data_files[:25]:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = str(entry.get("name", "")).strip().replace("\\", "/").lstrip("/")
+        if not raw_name:
+            continue
+        rel = Path(raw_name)
+        if rel.is_absolute() or ".." in rel.parts or raw_name in reserved:
+            continue
+        dest = (root / rel).resolve()
+        if root not in dest.parents:
+            continue
+        content = str(entry.get("content", ""))
+        payload_bytes: bytes
+        b64_match = re.match(r"^data:[^;]+;base64,(.+)$", content, flags=re.S)
+        if b64_match:
+            try:
+                payload_bytes = base64.b64decode(b64_match.group(1), validate=True)
+            except Exception:
+                payload_bytes = content.encode("utf-8", errors="replace")
+        else:
+            payload_bytes = content.encode("utf-8")
+        if total_bytes + len(payload_bytes) > max_total_bytes:
+            break
+        total_bytes += len(payload_bytes)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload_bytes)
+
+
 def _run_subprocess_in_group(
     cmd: list[str],
     cwd: Path,
@@ -408,6 +456,7 @@ def execute_local(
     theme: str = "dark",
     timeout_seconds: Optional[int] = None,
     args: Optional[list[str]] = None,
+    data_files: Optional[list[dict[str, str]]] = None,
 ) -> ExecutionResult:
     """Compile (if needed) and execute code in an isolated temporary directory."""
     spec = LANGUAGES.get(language)
@@ -471,6 +520,7 @@ def execute_local(
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH"), args=args
         )
+        _write_data_files(workdir, data_files, {src_path.name})
         src_path.write_text(code, encoding="utf-8")
 
         if compile_cmd:
@@ -609,6 +659,7 @@ async def execute_code(
     timeout_seconds: Optional[int] = None,
     auto_install: bool = False,
     args: Optional[list[str]] = None,
+    data_files: Optional[list[dict[str, str]]] = None,
 ) -> ExecutionResult:
     """Route execution according to server configuration without exposing backend details."""
     if language not in LANGUAGES:
@@ -658,6 +709,7 @@ async def execute_code(
             theme,
             timeout_seconds,
             args,
+            data_files,
         )
 
     result = await _run_once()
@@ -709,6 +761,7 @@ async def execute_interactive_ws(
     timeout_seconds: Optional[int] = None,
     auto_install: bool = False,
     args: Optional[list[str]] = None,
+    data_files: Optional[list[dict[str, str]]] = None,
 ) -> None:
     """Stream stdout/stderr in real time over WebSocket with interactive PTY stdin support."""
     spec = LANGUAGES.get(language)
@@ -801,6 +854,7 @@ async def execute_interactive_ws(
         src_path, compile_cmd, run_cmd = _resolve_commands(
             spec, workdir, code, exec_env.get("PATH"), args=args
         )
+        _write_data_files(workdir, data_files, {src_path.name})
         src_path.write_text(code, encoding="utf-8")
 
         if compile_cmd:

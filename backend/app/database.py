@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 from pathlib import Path
 import secrets
 import sqlite3
@@ -95,6 +96,7 @@ def init_db(db_path=settings.database_path) -> None:
         _ensure_column(conn, "projects", "owner_id", "TEXT DEFAULT NULL")
         _ensure_column(conn, "projects", "visibility", "TEXT NOT NULL DEFAULT 'private'")
         _ensure_column(conn, "projects", "public_access", "TEXT NOT NULL DEFAULT 'view'")
+        _ensure_column(conn, "projects", "data_files_json", "TEXT NOT NULL DEFAULT '[]'")
 
         conn.execute(
             """
@@ -283,8 +285,30 @@ def get_conn(db_path=settings.database_path, sync: bool = True) -> Iterator[sqli
         conn.close()
 
 
+def _normalize_data_files(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw[:25]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip().lstrip("/")
+        if not name or ".." in Path(name).parts:
+            continue
+        content = str(item.get("content", ""))
+        out.append({"name": name, "content": content})
+    return out
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return {key: row[key] for key in row.keys()}
+    data = {key: row[key] for key in row.keys()}
+    if "data_files_json" in data:
+        try:
+            parsed = json.loads(data.get("data_files_json") or "[]")
+        except Exception:
+            parsed = []
+        data["data_files"] = _normalize_data_files(parsed)
+    return data
 
 
 def _sanitize_profile(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -446,6 +470,7 @@ def create_project(
     owner_id: Optional[str] = None,
     visibility: str = "private",
     public_access: str = "view",
+    data_files: Optional[list[dict[str, str]]] = None,
     db_path=settings.database_path,
 ) -> dict[str, Any]:
     """Create and persist a new project."""
@@ -453,13 +478,14 @@ def create_project(
     now = _utc_now()
     vis = visibility if visibility in VALID_VISIBILITY else "private"
     acc = public_access if public_access in VALID_PUBLIC_ACCESS else "view"
+    clean_files = _normalize_data_files(data_files)
     with get_conn(db_path) as conn:
         conn.execute(
             """
             INSERT INTO projects (
                 id, title, language, code, stdin, last_output, last_status,
-                owner_id, visibility, public_access, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                owner_id, visibility, public_access, data_files_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -472,6 +498,7 @@ def create_project(
                 owner_id,
                 vis,
                 acc,
+                json.dumps(clean_files),
                 now,
                 now,
             ),
@@ -493,6 +520,7 @@ def update_project(
     last_status: Optional[str] = None,
     visibility: Optional[str] = None,
     public_access: Optional[str] = None,
+    data_files: Optional[list[dict[str, str]]] = None,
     viewer_id: Optional[str] = None,
     db_path=settings.database_path,
 ) -> Optional[dict[str, Any]]:
@@ -511,6 +539,11 @@ def update_project(
         if public_access in VALID_PUBLIC_ACCESS
         else existing.get("public_access", "view")
     )
+    next_files = (
+        _normalize_data_files(data_files)
+        if data_files is not None
+        else existing.get("data_files", [])
+    )
 
     updates = {
         "title": title if title is not None else existing["title"],
@@ -521,6 +554,7 @@ def update_project(
         "last_status": last_status if last_status is not None else existing["last_status"],
         "visibility": next_vis,
         "public_access": next_acc,
+        "data_files_json": json.dumps(next_files),
         "updated_at": _utc_now(),
     }
 
@@ -530,7 +564,7 @@ def update_project(
             UPDATE projects
             SET title = ?, language = ?, code = ?, stdin = ?,
                 last_output = ?, last_status = ?, visibility = ?, public_access = ?,
-                updated_at = ?
+                data_files_json = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -542,6 +576,7 @@ def update_project(
                 updates["last_status"],
                 updates["visibility"],
                 updates["public_access"],
+                updates["data_files_json"],
                 updates["updated_at"],
                 project_id,
             ),

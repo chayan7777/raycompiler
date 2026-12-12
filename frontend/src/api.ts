@@ -7,6 +7,7 @@ import type {
   ChatMessagesResponse,
   ChatRoomSummary,
   CloudWorkspaceState,
+  DataFile,
   ExecutionResult,
   ForgotPasswordResponse,
   FriendDetailResponse,
@@ -128,6 +129,7 @@ export async function executeCode(payload: {
   timeout_seconds?: number;
   auto_install?: boolean;
   args?: string[];
+  data_files?: DataFile[];
 }): Promise<ExecutionResult> {
   return requestJson<ExecutionResult>("/api/execute", {
     method: "POST",
@@ -151,6 +153,7 @@ export function openExecutionStream(
     timeout_seconds?: number;
     auto_install?: boolean;
     args?: string[];
+    data_files?: DataFile[];
   },
   handlers: {
     onStatus?: (phase: "compiling" | "running" | "installing") => void;
@@ -179,6 +182,7 @@ export function openExecutionStream(
         timeout_seconds: payload.timeout_seconds,
         auto_install: payload.auto_install ?? false,
         args: payload.args ?? [],
+        data_files: payload.data_files ?? [],
       })
     );
   };
@@ -300,6 +304,7 @@ export async function createProject(payload: {
   language: string;
   code: string;
   stdin: string;
+  data_files?: DataFile[];
   last_output: string;
   last_status: string;
   visibility?: ProjectVisibility;
@@ -319,6 +324,7 @@ export async function updateProject(
     language: string;
     code: string;
     stdin: string;
+    data_files: DataFile[];
     last_output: string;
     last_status: string;
     visibility: ProjectVisibility;

@@ -20,6 +20,7 @@ import {
   Download,
   Eraser,
   Eye,
+  FileText,
   FolderOpen,
   Home,
   Layers,
@@ -27,12 +28,14 @@ import {
   Maximize2,
   Package,
   Play,
+  Plus,
   RotateCcw,
   Save,
   Send,
   Sparkles,
   Square,
   TerminalSquare,
+  Upload,
   Wand2,
   X,
   Zap,
@@ -55,6 +58,7 @@ import type {
   AiDebugFixResponse,
   BugAnalysisResponse,
   CloudWorkspaceState,
+  DataFile,
   ExecutionResult,
   LanguageSpec,
   PackagesResponse,
@@ -190,6 +194,11 @@ export function EditorWorkspace({
   const [executionPhase, setExecutionPhase] = useState<"compiling" | "running" | "installing" | null>(null);
   const [autoInstallLibs, setAutoInstallLibs] = useState(true);
   const [heavyComputeMode, setHeavyComputeMode] = useState(false);
+  const [dataFiles, setDataFiles] = useState<DataFile[]>(() => activeProject?.data_files ?? []);
+  const [showDataFiles, setShowDataFiles] = useState(false);
+  const [newDataFileName, setNewDataFileName] = useState("");
+  const [editingDataFile, setEditingDataFile] = useState<string | null>(null);
+  const dataFileInputRef = useRef<HTMLInputElement | null>(null);
   const [liveStdout, setLiveStdout] = useState("");
   const [liveStderr, setLiveStderr] = useState("");
   const [terminalInput, setTerminalInput] = useState("");
@@ -284,6 +293,7 @@ export function EditorWorkspace({
       setVisibility(activeProject.visibility ?? "private");
       setPublicAccess(activeProject.public_access ?? "view");
       setCode(activeProject.code);
+      setDataFiles(activeProject.data_files ?? []);
       setBugReport(null);
       setAiFixSummary(null);
       setResult(
@@ -305,6 +315,7 @@ export function EditorWorkspace({
       setVisibility("private");
       setPublicAccess("view");
       setCode(cloudDraft.draft_code || defaultSpec?.starter_code || "");
+      setDataFiles([]);
       setBugReport(null);
       setAiFixSummary(null);
       setResult(
@@ -326,6 +337,7 @@ export function EditorWorkspace({
       setVisibility("private");
       setPublicAccess("view");
       setCode(defaultSpec?.starter_code ?? "");
+      setDataFiles([]);
       setBugReport(null);
       setAiFixSummary(null);
       setResult(null);
@@ -664,6 +676,7 @@ export function EditorWorkspace({
             theme,
             timeout_seconds: timeoutUsed,
             auto_install: true,
+            data_files: dataFiles,
           });
           const mergedLoaded = Array.from(
             new Set([
@@ -718,7 +731,7 @@ export function EditorWorkspace({
         setBugReport(null);
       }
     },
-    [languageId, autoInstallLibs, theme]
+    [languageId, autoInstallLibs, theme, dataFiles]
   );
 
   const runWithStdin = useCallback(
@@ -751,6 +764,7 @@ export function EditorWorkspace({
             theme,
             timeout_seconds: requestedTimeout,
             auto_install: autoInstallLibs,
+            data_files: dataFiles,
           },
           {
             onStatus(phase) {
@@ -775,6 +789,7 @@ export function EditorWorkspace({
                 theme,
                 timeout_seconds: requestedTimeout,
                 auto_install: autoInstallLibs,
+                data_files: dataFiles,
               })
                 .then((execResult) => {
                   void finalizeExecutionResult(execResult, targetCode, stdinPayload, requestedTimeout);
@@ -794,7 +809,7 @@ export function EditorWorkspace({
         setExecutionPhase(null);
       }
     },
-    [isRunning, code, heavyComputeMode, autoInstallLibs, languageId, theme, finalizeExecutionResult]
+    [isRunning, code, heavyComputeMode, autoInstallLibs, dataFiles, languageId, theme, finalizeExecutionResult]
   );
 
   const handleSendLiveStdin = (e: React.FormEvent) => {
@@ -898,6 +913,9 @@ export function EditorWorkspace({
         code,
         stdin: "",
         theme,
+        timeout_seconds: heavyComputeMode ? 180 : undefined,
+        auto_install: autoInstallLibs,
+        data_files: dataFiles,
       });
       setResult(rerun);
       setOutputTab("all");
@@ -946,6 +964,7 @@ export function EditorWorkspace({
             language: languageId,
             code,
             stdin: "",
+            data_files: dataFiles,
             last_output: combinedOutput,
             last_status: result?.status ?? "idle",
             ...(isOwner ? { visibility, public_access: publicAccess } : {}),
@@ -955,6 +974,7 @@ export function EditorWorkspace({
             language: languageId,
             code,
             stdin: "",
+            data_files: dataFiles,
             last_output: combinedOutput,
             last_status: result?.status ?? "idle",
             visibility,
@@ -982,6 +1002,7 @@ export function EditorWorkspace({
     projectId,
     languageId,
     code,
+    dataFiles,
     visibility,
     publicAccess,
     onProjectSaved,
@@ -1439,44 +1460,20 @@ export function EditorWorkspace({
 
             <div className="editor-pane-actions">
               <button
-            type="button"
-            className="btn"
-            style={
-              autoInstallLibs
-                ? {
-                    borderColor: "rgba(16, 185, 129, 0.45)",
-                    color: "#34d399",
-                    background: "rgba(16, 185, 129, 0.1)",
-                  }
-                : undefined
-            }
-            onClick={() => setAutoInstallLibs((prev) => !prev)}
-            title="Automatically install missing libraries & retry when running complex code"
-          >
-            <Download size={14} />
-            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn"
-            style={
-              heavyComputeMode
-                ? {
-                    borderColor: "rgba(245, 158, 11, 0.55)",
-                    color: "#fbbf24",
-                    background: "rgba(245, 158, 11, 0.12)",
-                  }
-                : undefined
-            }
-            onClick={() => setHeavyComputeMode((prev) => !prev)}
-            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
-          >
-            <Zap size={14} />
-            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
-          </button>
-
-          {!isReadOnly && (
+                type="button"
+                className="console-action-btn"
+                style={
+                  showDataFiles || dataFiles.length > 0
+                    ? { color: "#38bdf8", borderColor: "rgba(56, 189, 248, 0.45)" }
+                    : undefined
+                }
+                onClick={() => setShowDataFiles((prev) => !prev)}
+                title="Attach or create data files (CSV, JSON, TXT, lexicons) readable by your code"
+              >
+                <FileText size={13} />
+                Data Files ({dataFiles.length})
+              </button>
+              {!isReadOnly && (
                 <>
                   <button
                     type="button"
@@ -1516,6 +1513,183 @@ export function EditorWorkspace({
               <span className="shortcut-kbd-hint">Ctrl/Cmd + Enter</span>
             </div>
           </div>
+
+          {showDataFiles && (
+            <div
+              style={{
+                padding: "10px 14px",
+                borderBottom: "1px solid var(--border-color)",
+                background: "rgba(15, 23, 42, 0.55)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: "0.78rem", color: "var(--text-secondary)", fontWeight: 600 }}>
+                  Workspace Data Files (open via filename, e.g. <code>data.csv</code>):
+                </span>
+                <input
+                  ref={dataFileInputRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    files.forEach((f) => {
+                      if (f.size > 1_000_000) {
+                        setErrorBanner(`Data file '${f.name}' exceeds 1 MB limit.`);
+                        return;
+                      }
+                      const reader = new FileReader();
+                      const isText =
+                        f.type.startsWith("text/") ||
+                        /\.(txt|csv|tsv|json|yaml|yml|xml|md|lex|dat|ini|sql|log)$/i.test(f.name);
+                      reader.onload = () => {
+                        const val = typeof reader.result === "string" ? reader.result : "";
+                        setDataFiles((prev) => {
+                          const next = prev.filter((item) => item.name !== f.name);
+                          return [...next, { name: f.name, content: val }].slice(0, 25);
+                        });
+                        if (isText) setEditingDataFile(f.name);
+                      };
+                      if (isText) reader.readAsText(f);
+                      else reader.readAsDataURL(f);
+                    });
+                    e.target.value = "";
+                  }}
+                />
+                {!isReadOnly && (
+                  <>
+                    <button
+                      type="button"
+                      className="console-action-btn"
+                      onClick={() => dataFileInputRef.current?.click()}
+                    >
+                      <Upload size={12} />
+                      Upload File
+                    </button>
+                    <form
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const clean = newDataFileName.trim().replace(/^\/+/, "");
+                        if (!clean) return;
+                        setDataFiles((prev) =>
+                          prev.some((f) => f.name === clean)
+                            ? prev
+                            : [...prev, { name: clean, content: "" }].slice(0, 25)
+                        );
+                        setEditingDataFile(clean);
+                        setNewDataFileName("");
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="lib-custom-input"
+                        style={{ padding: "4px 8px", fontSize: "0.78rem", width: 150 }}
+                        value={newDataFileName}
+                        onChange={(e) => setNewDataFileName(e.target.value)}
+                        placeholder="data.csv / input.txt"
+                      />
+                      <button type="submit" className="console-action-btn" disabled={!newDataFileName.trim()}>
+                        <Plus size={12} />
+                        New
+                      </button>
+                    </form>
+                  </>
+                )}
+              </div>
+
+              {dataFiles.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {dataFiles.map((df) => (
+                    <span
+                      key={df.name}
+                      className="mini-tag"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        cursor: "pointer",
+                        borderColor:
+                          editingDataFile === df.name
+                            ? "rgba(56, 189, 248, 0.7)"
+                            : "rgba(148, 163, 184, 0.35)",
+                      }}
+                      onClick={() =>
+                        setEditingDataFile((cur) => (cur === df.name ? null : df.name))
+                      }
+                    >
+                      <FileText size={11} />
+                      <span>{df.name}</span>
+                      {!isReadOnly && (
+                        <button
+                          type="button"
+                          aria-label={`Remove ${df.name}`}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            color: "var(--text-muted)",
+                            cursor: "pointer",
+                            padding: 0,
+                            display: "inline-flex",
+                          }}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setDataFiles((prev) => prev.filter((item) => item.name !== df.name));
+                            if (editingDataFile === df.name) setEditingDataFile(null);
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {editingDataFile && (() => {
+                const targetFile = dataFiles.find((f) => f.name === editingDataFile);
+                if (!targetFile) return null;
+                if (targetFile.content.startsWith("data:")) {
+                  return (
+                    <div style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                      Binary file <code>{targetFile.name}</code> attached ({Math.round(targetFile.content.length * 0.75)} bytes).
+                    </div>
+                  );
+                }
+                return (
+                  <textarea
+                    value={targetFile.content}
+                    readOnly={isReadOnly}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDataFiles((prev) =>
+                        prev.map((item) =>
+                          item.name === targetFile.name ? { ...item, content: val } : item
+                        )
+                      );
+                    }}
+                    placeholder={`Contents of ${targetFile.name}...`}
+                    rows={4}
+                    style={{
+                      width: "100%",
+                      fontFamily: '"JetBrains Mono", monospace',
+                      fontSize: "0.8rem",
+                      padding: 8,
+                      borderRadius: 8,
+                      border: "1px solid var(--border-color)",
+                      background: "rgba(2, 6, 23, 0.7)",
+                      color: "var(--text-primary)",
+                      resize: "vertical",
+                    }}
+                  />
+                );
+              })()}
+            </div>
+          )}
+
           <div
             className={`editor-surface ${
               isDebuggingAi || isScanningBugs ? "ai-debugging-active" : ""

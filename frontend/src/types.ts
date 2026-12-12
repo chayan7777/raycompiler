@@ -9,6 +9,11 @@ export interface LanguageSpec {
   starter_code: string;
 }
 
+export interface DataFile {
+  name: string;
+  content: string;
+}
+
 export interface ExecutionResult {
   status: "success" | "compile_error" | "runtime_error" | "timeout" | "unavailable";
   stdout: string;
@@ -105,6 +110,7 @@ export interface Project {
   language: string;
   code: string;
   stdin: string;
+  data_files?: DataFile[];
   last_output: string;
   last_status: string;
   owner_id?: string | null;

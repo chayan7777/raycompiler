@@ -110,6 +110,9 @@ class ExecuteRequest(BaseModel):
     code: str = Field(..., max_length=200_000)
     stdin: str = Field(default="", max_length=50_000)
     theme: str = Field(default="dark", max_length=16)
+    timeout_seconds: Optional[int] = Field(default=None, ge=5, le=240)
+    auto_install: bool = False
+    args: list[str] = Field(default_factory=list, max_length=32)
 
 
 class ExecuteResponse(BaseModel):
@@ -125,6 +128,7 @@ class ExecuteResponse(BaseModel):
     missing_package: Optional[str] = None
     images: list[str] = Field(default_factory=list)
     html_preview: Optional[str] = None
+    auto_installed_packages: list[str] = Field(default_factory=list)
 
 
 class PackageInstallRequest(BaseModel):
@@ -460,7 +464,15 @@ async def run_code(payload: ExecuteRequest) -> ExecuteResponse:
     if payload.language not in LANGUAGES:
         raise HTTPException(status_code=400, detail=f"Unsupported language: {payload.language}")
 
-    result = await execute_code(payload.language, payload.code, payload.stdin, theme=payload.theme)
+    result = await execute_code(
+        payload.language,
+        payload.code,
+        payload.stdin,
+        theme=payload.theme,
+        timeout_seconds=payload.timeout_seconds,
+        auto_install=payload.auto_install,
+        args=payload.args,
+    )
     return ExecuteResponse(
         status=result.status,
         stdout=result.stdout,
@@ -472,6 +484,7 @@ async def run_code(payload: ExecuteRequest) -> ExecuteResponse:
         missing_package=result.missing_package,
         images=result.images,
         html_preview=result.html_preview,
+        auto_installed_packages=result.auto_installed_packages,
     )
 
 
@@ -485,7 +498,21 @@ async def stream_run_code(websocket: WebSocket) -> None:
         code = str(init_msg.get("code", ""))
         stdin = str(init_msg.get("stdin", ""))
         theme = str(init_msg.get("theme", "dark"))
-        await execute_interactive_ws(websocket, language, code, stdin, theme=theme)
+        raw_timeout = init_msg.get("timeout_seconds")
+        req_timeout = int(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+        auto_install = bool(init_msg.get("auto_install", False))
+        raw_args = init_msg.get("args")
+        req_args = [str(a) for a in raw_args][:32] if isinstance(raw_args, list) else None
+        await execute_interactive_ws(
+            websocket,
+            language,
+            code,
+            stdin,
+            theme=theme,
+            timeout_seconds=req_timeout,
+            auto_install=auto_install,
+            args=req_args,
+        )
     except WebSocketDisconnect:
         return
     except Exception as exc:

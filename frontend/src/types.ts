@@ -20,6 +20,7 @@ export interface ExecutionResult {
   missing_package?: string | null;
   images?: string[];
   html_preview?: string | null;
+  auto_installed_packages?: string[];
 }
 
 export interface BugReportItem {

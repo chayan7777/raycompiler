@@ -47,7 +47,7 @@ class Settings:
         if db_url.startswith("postgres://"):
             db_url = "postgresql://" + db_url[len("postgres://") :]
 
-        timeout = int(os.getenv("EXECUTION_TIMEOUT_SECONDS", "30"))
+        timeout = int(os.getenv("EXECUTION_TIMEOUT_SECONDS", "90"))
         max_chars = int(os.getenv("MAX_OUTPUT_CHARS", "65536"))
         smtp_port = int(os.getenv("SMTP_PORT", "587"))
 
@@ -55,8 +55,8 @@ class Settings:
             execution_mode=mode,
             colab_bridge_url=os.getenv("COLAB_BRIDGE_URL", "").strip().rstrip("/"),
             colab_bridge_secret=os.getenv("COLAB_BRIDGE_SECRET", "").strip(),
-            execution_timeout_seconds=max(1, min(timeout, 120)),
-            max_output_chars=max(1024, min(max_chars, 262144)),
+            execution_timeout_seconds=max(1, min(timeout, 300)),
+            max_output_chars=max(1024, min(max_chars, 524288)),
             database_path=db_path,
             database_url=db_url,
             b2_key_id=os.getenv("B2_KEY_ID", "").strip(),

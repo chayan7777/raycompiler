@@ -253,6 +253,8 @@ LIBRARY_CATALOG: dict[str, list[LibraryEntry]] = {
     ],
     "typescript": [
         LibraryEntry("node:fs / node:crypto / node:path", "node:fs", "Node Built-in", "Core Node.js runtime APIs", builtin=True),
+        LibraryEntry("tsx", "tsx", "TypeScript Runtime", "Fast TypeScript & ESM runner (enums, namespaces, decorators)"),
+        LibraryEntry("typescript", "typescript", "TypeScript Compiler", "Official tsc compiler for full TypeScript language support"),
         LibraryEntry("zod", "zod", "Validation", "TypeScript-first schema validation with type inference"),
         LibraryEntry("lodash", "lodash", "Utilities", "Collection, object, and functional utilities"),
         LibraryEntry("axios", "axios", "Web & APIs", "Typed HTTP client for APIs"),
@@ -1156,6 +1158,14 @@ def detect_missing_library(
             hdr = m.group(1).strip()
             aliases = CPP_HEADER_ALIASES if language == "cpp" else C_HEADER_ALIASES
             mapped = aliases.get(hdr.lower())
+            if not mapped:
+                low = hdr.lower()
+                if low.startswith("eigen/"):
+                    mapped = "eigen"
+                elif low.startswith("stb_"):
+                    mapped = "stb"
+                elif low.startswith("ut") and language == "c":
+                    mapped = "uthash"
             if mapped:
                 return hdr, mapped
 
@@ -1170,6 +1180,23 @@ def detect_missing_library(
                 parts = mod_path.split("/")
                 root_mod = "/".join(parts[:3]) if len(parts) >= 3 else mod_path
                 return mod_path, root_mod
+
+    if language == "php":
+        m = re.search(r'Class\s+["\']([^"\']+)["\']\s+not found', combined)
+        if m:
+            cls_name = m.group(1).strip().lstrip("\\")
+            prefix = cls_name.split("\\")[0].lower()
+            php_class_map = {
+                "parsedown": "erusev/parsedown",
+                "carbon": "nesbot/carbon",
+                "ramsey": "ramsey/uuid",
+                "monolog": "monolog/monolog",
+                "dotenv": "vlucas/phpdotenv",
+                "symfony": "symfony/yaml",
+                "faker": "fakerphp/faker",
+            }
+            if prefix in php_class_map:
+                return cls_name, php_class_map[prefix]
 
     return None, None
 

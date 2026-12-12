@@ -634,3 +634,9 @@ if _IMAGE_DIR_RAW:
     builtins.__import__ = _ray_import
     atexit.register(_save_open_matplotlib_figures)
     atexit.register(_flush_turtle_screens)
+
+try:
+    if sys.getrecursionlimit() < 4000:
+        sys.setrecursionlimit(4000)
+except Exception:
+    pass

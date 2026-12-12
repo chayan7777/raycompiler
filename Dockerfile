@@ -21,6 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       g++ \
       gcc \
       gnupg \
+      libcurl4-openssl-dev \
+      libsqlite3-dev \
+      libssl-dev \
       make \
       php-cli \
       php-curl \
@@ -48,6 +51,7 @@ RUN pip install --no-cache-dir --prefer-binary \
       tabulate tqdm colorama faker pytest openpyxl opencv-python-headless \
       statsmodels nltk wordcloud flask sqlalchemy cryptography polars duckdb \
       pycryptodome PyJWT PyMuPDF qrcode lxml markdown Jinja2 mpmath \
+      aiohttp pyarrow python-docx pypdf textblob \
     && pip install --no-cache-dir --prefer-binary \
       --extra-index-url https://download.pytorch.org/whl/cpu \
       torch \
@@ -60,6 +64,7 @@ RUN mkdir -p /app/backend/.user_libs/node /app/backend/.user_libs/ruby \
     && npm install --prefix /app/backend/.user_libs/node --no-audit --no-fund \
       lodash axios express cheerio mathjs decimal.js dayjs luxon date-fns \
       zod validator rxjs uuid nanoid yaml marked crypto-js chalk ramda \
+      tsx typescript \
       tailwindcss bootstrap bulma animate.css @picocss/pico \
       chart.js d3 three p5 leaflet echarts gsap lucide sweetalert2 \
       swiper aos sortablejs canvas-confetti alpinejs htmx.org \
@@ -75,6 +80,9 @@ COPY backend/ ./backend/
 
 # Pre-load curated Java (Maven JARs), C++ & C (headers), Go (modules + GOCACHE), and PHP (Composer) libraries
 RUN cd /app/backend && python -c "import asyncio; from app.packages import install_all_packages; res=[(l, *asyncio.run(install_all_packages(l))) for l in ('java','cpp','c','go','php')]; print(res); assert all(ok for _, ok, _ in res), res" \
+    && cd /app/backend && python -c "from app.packages import ensure_cpp_bits_header; ensure_cpp_bits_header()" \
+    && (g++ -std=c++20 -O0 -pthread -x c++-header /app/backend/.user_libs/cpp/bits/stdc++.h -o /app/backend/.user_libs/cpp/bits/stdc++.h.gch || true) \
+    && (g++ -std=c++20 -O0 -pthread -x c++-header /app/backend/.user_libs/cpp/nlohmann/json.hpp -o /app/backend/.user_libs/cpp/nlohmann/json.hpp.gch || true) \
     && (cd /app/backend/.user_libs/go/workspace \
     && printf 'package main\nimport ("fmt"; "github.com/google/uuid")\nfunc main(){ fmt.Println(len(uuid.NewString())) }\n' > _warm_check.go \
     && GOCACHE=/app/backend/.user_libs/go/cache GOPATH=/app/backend/.user_libs/go GOMODCACHE=/app/backend/.user_libs/go/pkg/mod GOTOOLCHAIN=local CGO_ENABLED=0 \

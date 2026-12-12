@@ -37,6 +37,7 @@ from .packages import (
     USER_LIBS_DIR,
     detect_missing_library,
     ensure_cpp_bits_header,
+    install_package,
 )
 
 RUNTIME_HOOKS_DIR = Path(__file__).resolve().parent / "runtime_hooks"
@@ -58,6 +59,7 @@ class ExecutionResult:
     missing_package: Optional[str] = None
     images: list[str] = field(default_factory=list)
     html_preview: Optional[str] = None
+    auto_installed_packages: list[str] = field(default_factory=list)
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -84,31 +86,97 @@ def _detect_java_classname(code: str) -> str:
     return "Main"
 
 
+def _detect_java_package(code: str) -> str:
+    """Extract optional package declaration from Java source."""
+    for line in code.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            continue
+        m = re.match(r"^package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", stripped)
+        if m:
+            return m.group(1)
+        break
+    return ""
+
+
+def _uses_js_esm(code: str) -> bool:
+    """Return True when JavaScript source uses ES Module syntax or top-level await."""
+    if re.search(r"\b(?:module\.exports|require\s*\()", code):
+        return False
+    return bool(re.search(r"(?:^|\n)\s*(?:import|export)\s+[^\n]*from\s+['\"]|(?:^|\n)\s*export\s+(?:default|const|let|var|function|async|class)\b|(?:^|\n)\s*await\s+", code))
+
+
+def _detect_c_cpp_link_flags(code: str) -> list[str]:
+    """Infer system library linker flags from C/C++ #include headers."""
+    flags: list[str] = []
+    if re.search(r"#\s*include\s*[<\"](?:sqlite3\.h)[>\"]", code):
+        flags.append("-lsqlite3")
+    if re.search(r"#\s*include\s*[<\"](?:openssl/)", code):
+        flags.extend(["-lssl", "-lcrypto"])
+    if re.search(r"#\s*include\s*[<\"](?:curl/)", code):
+        flags.append("-lcurl")
+    if re.search(r"#\s*include\s*[<\"](?:zlib\.h)[>\"]", code):
+        flags.append("-lz")
+    return flags
+
+
+def _resolve_effective_timeout(
+    language: str,
+    code: str,
+    base_timeout: int,
+    requested_timeout: Optional[int] = None,
+) -> int:
+    """Compute execution timeout with automatic boost for heavy compiles/ML workloads."""
+    if requested_timeout is not None:
+        return max(5, min(int(requested_timeout), 240))
+    if language == "python" and re.search(
+        r"\b(?:torch|tensorflow|sklearn|cv2|scipy|pandas|matplotlib|seaborn|wordcloud|statsmodels|nltk|pyarrow)\b",
+        code,
+    ):
+        return max(base_timeout, 120)
+    if language in {"cpp", "c", "java", "go", "rust"} and (
+        len(code) > 800
+        or re.search(r"#\s*include\s*[<\"](?:nlohmann|Eigen|httplib|doctest|curl|openssl|sqlite3)", code)
+        or (language in {"java", "go"} and "import " in code)
+    ):
+        return max(base_timeout, 120)
+    return base_timeout
+
+
 def _resolve_commands(
     spec: LanguageSpec,
     workdir: Path,
     code: str,
     exec_path: Optional[str] = None,
+    args: Optional[list[str]] = None,
 ) -> tuple[Path, Optional[list[str]], list[str]]:
     """Resolve source file path, compile command, and run command inside workdir."""
+    java_pkg = ""
     if spec.id == "java":
         classname = _detect_java_classname(code)
+        java_pkg = _detect_java_package(code)
         src_path = workdir / f"{classname}.java"
         out_path = workdir / classname
+    elif spec.id == "javascript":
+        ext = ".mjs" if _uses_js_esm(code) else ".js"
+        src_path = workdir / f"main{ext}"
+        out_path = workdir / "program.out"
+        classname = "Main"
     elif spec.id == "typescript":
         src_path = workdir / spec.filename
         out_path = workdir / "main.js"
+        cli_args = [str(a) for a in (args or [])][:32]
         tsx_bin = shutil.which("tsx", path=exec_path)
         if tsx_bin:
-            return src_path, None, [tsx_bin, str(src_path)]
+            return src_path, None, [tsx_bin, str(src_path), *cli_args]
         tsc_bin = shutil.which("tsc", path=exec_path)
         if tsc_bin:
             return (
                 src_path,
                 [tsc_bin, "--target", "ES2022", "--module", "commonjs", "--outDir", str(workdir), str(src_path)],
-                ["node", str(out_path)],
+                ["node", str(out_path), *cli_args],
             )
-        return src_path, None, ["node", str(src_path)]
+        return src_path, None, ["node", str(src_path), *cli_args]
     else:
         src_path = workdir / spec.filename
         out_path = workdir / "program.out"
@@ -118,19 +186,20 @@ def _resolve_commands(
         "{file}": str(src_path),
         "{out}": str(out_path),
         "{workdir}": str(workdir),
-        "{classname}": classname if spec.id == "java" else "Main",
+        "{classname}": f"{java_pkg}.{classname}" if (spec.id == "java" and java_pkg) else (classname if spec.id == "java" else "Main"),
     }
 
     def _expand(parts: list[str]) -> list[str]:
         return [replacements.get(part, part) for part in parts]
 
+    extra_link_flags = _detect_c_cpp_link_flags(code) if spec.id in {"cpp", "c"} else []
     compile_cmd = _expand(spec.compile_cmd) if spec.compile_cmd else None
     if spec.id == "cpp" and compile_cmd:
         cpp_inc = ensure_cpp_bits_header()
-        compile_cmd = [compile_cmd[0], f"-I{cpp_inc}", *compile_cmd[1:]]
+        compile_cmd = [compile_cmd[0], f"-I{cpp_inc}", *compile_cmd[1:], *extra_link_flags]
     if spec.id == "c" and compile_cmd:
         extra_c_flags = [f"-I{CPP_INCLUDE_DIR}"] if CPP_INCLUDE_DIR.exists() else []
-        compile_cmd = [compile_cmd[0], *extra_c_flags, *compile_cmd[1:], "-lm", "-pthread"]
+        compile_cmd = [compile_cmd[0], *extra_c_flags, *compile_cmd[1:], "-lm", "-pthread", *extra_link_flags]
     if spec.id == "java":
         java_cp_entries = [str(workdir)]
         if JAVA_LIBS_DIR.exists() and any(JAVA_LIBS_DIR.glob("*.jar")):
@@ -144,6 +213,8 @@ def _resolve_commands(
                 "-J-XX:TieredStopAtLevel=1",
                 "-cp",
                 java_cp,
+                "-d",
+                str(workdir),
                 *compile_cmd[1:],
             ]
 
@@ -161,12 +232,15 @@ def _resolve_commands(
             "-XX:TieredStopAtLevel=1",
             "-cp",
             os.pathsep.join(java_cp_entries),
-            classname,
+            replacements["{classname}"],
         ]
     elif spec.id == "php":
         autoload = PHP_LIBS_DIR / "vendor" / "autoload.php"
         if autoload.exists():
             run_cmd = [run_cmd[0], "-d", f"auto_prepend_file={autoload}", str(src_path)]
+
+    if args:
+        run_cmd.extend(str(a) for a in args[:32])
 
     search_path = exec_path or get_augmented_path()
     if compile_cmd and not Path(compile_cmd[0]).is_absolute():
@@ -332,6 +406,8 @@ def execute_local(
     stdin: str = "",
     cfg: Settings = settings,
     theme: str = "dark",
+    timeout_seconds: Optional[int] = None,
+    args: Optional[list[str]] = None,
 ) -> ExecutionResult:
     """Compile (if needed) and execute code in an isolated temporary directory."""
     spec = LANGUAGES.get(language)
@@ -378,6 +454,9 @@ def execute_local(
         )
 
     started = time.perf_counter()
+    effective_timeout = _resolve_effective_timeout(
+        language, code, cfg.execution_timeout_seconds, timeout_seconds
+    )
     with tempfile.TemporaryDirectory(prefix="ray_exec_") as tmp_dir:
         workdir = Path(tmp_dir)
         images_dir = workdir / ".ray_images"
@@ -390,7 +469,7 @@ def execute_local(
         _prepare_workdir_links(language, workdir, code)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
-            spec, workdir, code, exec_env.get("PATH")
+            spec, workdir, code, exec_env.get("PATH"), args=args
         )
         src_path.write_text(code, encoding="utf-8")
 
@@ -400,14 +479,14 @@ def execute_local(
                 workdir,
                 exec_env,
                 None,
-                cfg.execution_timeout_seconds,
+                effective_timeout,
             )
             if comp_timed_out:
                 elapsed = int((time.perf_counter() - started) * 1000)
                 return ExecutionResult(
                     status="timeout",
                     stdout="",
-                    stderr=f"Compilation timed out after {cfg.execution_timeout_seconds}s.",
+                    stderr=f"Compilation timed out after {effective_timeout}s.",
                     compile_output="",
                     exit_code=None,
                     duration_ms=elapsed,
@@ -433,14 +512,14 @@ def execute_local(
             workdir,
             exec_env,
             stdin,
-            cfg.execution_timeout_seconds,
+            effective_timeout,
         )
         if run_timed_out:
             elapsed = int((time.perf_counter() - started) * 1000)
             return ExecutionResult(
                 status="timeout",
                 stdout=_truncate(run_out, cfg.max_output_chars),
-                stderr=f"Execution timed out after {cfg.execution_timeout_seconds}s.",
+                stderr=f"Execution timed out after {effective_timeout}s.",
                 compile_output="",
                 exit_code=None,
                 duration_ms=elapsed,
@@ -527,6 +606,9 @@ async def execute_code(
     stdin: str = "",
     cfg: Settings = settings,
     theme: str = "dark",
+    timeout_seconds: Optional[int] = None,
+    auto_install: bool = False,
+    args: Optional[list[str]] = None,
 ) -> ExecutionResult:
     """Route execution according to server configuration without exposing backend details."""
     if language not in LANGUAGES:
@@ -539,31 +621,64 @@ async def execute_code(
             duration_ms=0,
         )
 
-    if cfg.execution_mode in {"colab", "hybrid"} and cfg.colab_bridge_url:
-        remote_result = await execute_via_colab(language, code, stdin, cfg)
-        if remote_result is not None:
-            return remote_result
-        if cfg.execution_mode == "colab":
+    attempted_installs: set[str] = set()
+    auto_installed: list[str] = []
+
+    async def _run_once() -> ExecutionResult:
+        if cfg.execution_mode in {"colab", "hybrid"} and cfg.colab_bridge_url:
+            remote_result = await execute_via_colab(language, code, stdin, cfg)
+            if remote_result is not None:
+                return remote_result
+            if cfg.execution_mode == "colab":
+                return ExecutionResult(
+                    status="unavailable",
+                    stdout="",
+                    stderr="Execution engine is temporarily unavailable. Please try again shortly.",
+                    compile_output="",
+                    exit_code=None,
+                    duration_ms=0,
+                )
+
+        if cfg.execution_mode == "colab" and not cfg.colab_bridge_url:
             return ExecutionResult(
                 status="unavailable",
                 stdout="",
-                stderr="Execution engine is temporarily unavailable. Please try again shortly.",
+                stderr="Execution engine is not configured on the server.",
                 compile_output="",
                 exit_code=None,
                 duration_ms=0,
             )
 
-    if cfg.execution_mode == "colab" and not cfg.colab_bridge_url:
-        return ExecutionResult(
-            status="unavailable",
-            stdout="",
-            stderr="Execution engine is not configured on the server.",
-            compile_output="",
-            exit_code=None,
-            duration_ms=0,
+        return await asyncio.to_thread(
+            execute_local,
+            language,
+            code,
+            stdin,
+            cfg,
+            theme,
+            timeout_seconds,
+            args,
         )
 
-    return await asyncio.to_thread(execute_local, language, code, stdin, cfg, theme)
+    result = await _run_once()
+    while (
+        auto_install
+        and len(auto_installed) < 3
+        and result.status in {"compile_error", "runtime_error"}
+        and result.missing_package
+        and result.missing_package not in attempted_installs
+    ):
+        pkg = result.missing_package
+        attempted_installs.add(pkg)
+        ok, _msg = await install_package(language, pkg, cfg)
+        if not ok:
+            break
+        auto_installed.append(pkg)
+        result = await _run_once()
+
+    if auto_installed:
+        result.auto_installed_packages = auto_installed
+    return result
 
 
 def _configure_pty_slave(slave_fd: int) -> None:
@@ -591,6 +706,9 @@ async def execute_interactive_ws(
     initial_stdin: str = "",
     cfg: Settings = settings,
     theme: str = "dark",
+    timeout_seconds: Optional[int] = None,
+    auto_install: bool = False,
+    args: Optional[list[str]] = None,
 ) -> None:
     """Stream stdout/stderr in real time over WebSocket with interactive PTY stdin support."""
     spec = LANGUAGES.get(language)
@@ -665,6 +783,11 @@ async def execute_interactive_ws(
         return
 
     started = time.perf_counter()
+    effective_timeout = _resolve_effective_timeout(
+        language, code, cfg.execution_timeout_seconds, timeout_seconds
+    )
+    auto_installed: list[str] = []
+    attempted_installs: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="ray_exec_ws_") as tmp_dir:
         workdir = Path(tmp_dir)
         images_dir = workdir / ".ray_images"
@@ -676,59 +799,76 @@ async def execute_interactive_ws(
         _prepare_workdir_links(language, workdir, code)
 
         src_path, compile_cmd, run_cmd = _resolve_commands(
-            spec, workdir, code, exec_env.get("PATH")
+            spec, workdir, code, exec_env.get("PATH"), args=args
         )
         src_path.write_text(code, encoding="utf-8")
 
         if compile_cmd:
             await websocket.send_json({"type": "status", "phase": "compiling"})
-            try:
-                comp = await asyncio.to_thread(
-                    subprocess.run,
+            while True:
+                comp_rc, comp_out, comp_err, comp_timed_out = await asyncio.to_thread(
+                    _run_subprocess_in_group,
                     compile_cmd,
-                    cwd=workdir,
-                    env=exec_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=cfg.execution_timeout_seconds,
+                    workdir,
+                    exec_env,
+                    None,
+                    effective_timeout,
                 )
-            except subprocess.TimeoutExpired:
-                elapsed = int((time.perf_counter() - started) * 1000)
-                await websocket.send_json({
-                    "type": "done",
-                    "result": {
-                        "status": "timeout",
-                        "stdout": "",
-                        "stderr": f"Compilation timed out after {cfg.execution_timeout_seconds}s.",
-                        "compile_output": "",
-                        "exit_code": None,
-                        "duration_ms": elapsed,
-                        "missing_library": None,
-                        "missing_package": None,
-                        "images": [],
-                    },
-                })
-                return
+                if comp_timed_out:
+                    elapsed = int((time.perf_counter() - started) * 1000)
+                    await websocket.send_json({
+                        "type": "done",
+                        "result": {
+                            "status": "timeout",
+                            "stdout": "",
+                            "stderr": f"Compilation timed out after {effective_timeout}s.",
+                            "compile_output": "",
+                            "exit_code": None,
+                            "duration_ms": elapsed,
+                            "missing_library": None,
+                            "missing_package": None,
+                            "images": [],
+                            "auto_installed_packages": auto_installed,
+                        },
+                    })
+                    return
 
-            if comp.returncode != 0:
-                elapsed = int((time.perf_counter() - started) * 1000)
-                compile_msg = _truncate((comp.stderr or comp.stdout).strip(), cfg.max_output_chars)
-                missing_lib, missing_pkg = detect_missing_library(language, "", compile_msg)
-                await websocket.send_json({
-                    "type": "done",
-                    "result": {
-                        "status": "compile_error",
-                        "stdout": "",
-                        "stderr": "",
-                        "compile_output": compile_msg,
-                        "exit_code": comp.returncode,
-                        "duration_ms": elapsed,
-                        "missing_library": missing_lib,
-                        "missing_package": missing_pkg,
-                        "images": [],
-                    },
-                })
-                return
+                if comp_rc != 0:
+                    compile_msg = _truncate((comp_err or comp_out).strip(), cfg.max_output_chars)
+                    missing_lib, missing_pkg = detect_missing_library(language, "", compile_msg)
+                    if (
+                        auto_install
+                        and len(auto_installed) < 3
+                        and missing_pkg
+                        and missing_pkg not in attempted_installs
+                    ):
+                        attempted_installs.add(missing_pkg)
+                        await websocket.send_json({"type": "status", "phase": "installing"})
+                        ok, _ = await install_package(language, missing_pkg, cfg)
+                        if ok:
+                            auto_installed.append(missing_pkg)
+                            src_path, compile_cmd, run_cmd = _resolve_commands(
+                                spec, workdir, code, exec_env.get("PATH"), args=args
+                            )
+                            continue
+                    elapsed = int((time.perf_counter() - started) * 1000)
+                    await websocket.send_json({
+                        "type": "done",
+                        "result": {
+                            "status": "compile_error",
+                            "stdout": "",
+                            "stderr": "",
+                            "compile_output": compile_msg,
+                            "exit_code": comp_rc,
+                            "duration_ms": elapsed,
+                            "missing_library": missing_lib,
+                            "missing_package": missing_pkg,
+                            "images": [],
+                            "auto_installed_packages": auto_installed,
+                        },
+                    })
+                    return
+                break
 
         await websocket.send_json({"type": "status", "phase": "running"})
         master_fd, slave_fd = pty.openpty()
@@ -775,7 +915,7 @@ async def execute_interactive_ws(
         stdout_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         stdout_buf: list[str] = []
         total_out_chars = 0
-        max_session_seconds = max(cfg.execution_timeout_seconds, 120)
+        max_session_seconds = max(effective_timeout, 120)
         last_activity = time.perf_counter()
         user_stopped = False
         timed_out = False

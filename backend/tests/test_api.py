@@ -2001,6 +2001,105 @@ class RayCompilerTests(unittest.TestCase):
                 runner_mod._prepare_workdir_links("php", workdir)
                 self.assertTrue((workdir / "vendor").exists())
 
+    def test_complex_execution_esm_java_pkg_clinking_autoinstall_and_timeout(self) -> None:
+        from app import packages as pkg_mod
+        from app import runner as runner_mod
+        from app.languages import LANGUAGES
+
+        # 1. JS ESM + top-level await executes cleanly using .mjs and receives CLI args
+        esm_res = self.client.post(
+            "/api/execute",
+            json={
+                "language": "javascript",
+                "code": (
+                    "import path from 'node:path';\n"
+                    "const val = await Promise.resolve(path.basename('/a/b/ok'));\n"
+                    "console.log('ESM_OK', val, process.argv.slice(2).join(','));\n"
+                ),
+                "args": ["--mode", "heavy"],
+            },
+        )
+        self.assertEqual(esm_res.status_code, 200, esm_res.text)
+        esm_body = esm_res.json()
+        self.assertEqual(esm_body["status"], "success", esm_body)
+        self.assertIn("ESM_OK ok --mode,heavy", esm_body["stdout"])
+
+        # 2. Java package declaration + -d workdir + FQCN class invocation
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wdir = Path(tmp_dir)
+            j_src, j_comp, j_run = runner_mod._resolve_commands(
+                LANGUAGES["java"],
+                wdir,
+                "package com.ray.demo;\npublic class App {\n  public static void main(String[] a){}\n}\n",
+                args=["hello"],
+            )
+            self.assertEqual(j_src.name, "App.java")
+            self.assertIn("-d", j_comp)
+            self.assertIn("com.ray.demo.App", j_run)
+            self.assertEqual(j_run[-1], "hello")
+
+            # 3. C/C++ automatic system library linking from #include headers
+            _c_src, cpp_comp, cpp_run = runner_mod._resolve_commands(
+                LANGUAGES["cpp"],
+                wdir,
+                "#include <sqlite3.h>\n#include <openssl/sha.h>\n#include <curl/curl.h>\n#include <zlib.h>\nint main(){return 0;}\n",
+                args=["arg1"],
+            )
+            for flag in ("-lsqlite3", "-lssl", "-lcrypto", "-lcurl", "-lz"):
+                self.assertIn(flag, cpp_comp)
+            self.assertEqual(cpp_run[-1], "arg1")
+
+        # 4. Adaptive heavy-workload timeout boost
+        self.assertEqual(runner_mod._resolve_effective_timeout("python", "print(1)", 30, None), 30)
+        self.assertEqual(
+            runner_mod._resolve_effective_timeout("python", "import torch\nprint(torch.__version__)", 30, None),
+            120,
+        )
+        self.assertEqual(runner_mod._resolve_effective_timeout("python", "print(1)", 30, 180), 180)
+
+        # 5. Expanded PHP & Eigen missing-library detection
+        self.assertEqual(
+            pkg_mod.detect_missing_library("php", 'Fatal error: Uncaught Error: Class "Parsedown" not found', ""),
+            ("Parsedown", "erusev/parsedown"),
+        )
+        self.assertEqual(
+            pkg_mod.detect_missing_library("cpp", "", "fatal error: Eigen/Dense: No such file or directory"),
+            ("Eigen/Dense", "eigen"),
+        )
+
+        # 6. auto_install=True automatically installs missing package & retries cleanly
+        first_fail = runner_mod.ExecutionResult(
+            status="runtime_error",
+            stdout="",
+            stderr="ModuleNotFoundError: No module named 'fake_pkg'",
+            compile_output="",
+            exit_code=1,
+            duration_ms=12,
+            missing_library="fake_pkg",
+            missing_package="fake-pkg",
+        )
+        second_ok = runner_mod.ExecutionResult(
+            status="success",
+            stdout="AUTO_OK\n",
+            stderr="",
+            compile_output="",
+            exit_code=0,
+            duration_ms=15,
+        )
+        with (
+            patch("app.runner.execute_local", side_effect=[first_fail, second_ok]),
+            patch("app.runner.install_package", new=AsyncMock(return_value=(True, "Loaded 'fake-pkg'."))),
+        ):
+            auto_res = self.client.post(
+                "/api/execute",
+                json={"language": "python", "code": "import fake_pkg\nprint('AUTO_OK')", "auto_install": True},
+            )
+            self.assertEqual(auto_res.status_code, 200, auto_res.text)
+            auto_body = auto_res.json()
+            self.assertEqual(auto_body["status"], "success")
+            self.assertEqual(auto_body["stdout"], "AUTO_OK\n")
+            self.assertEqual(auto_body["auto_installed_packages"], ["fake-pkg"])
+
     def test_database_snapshot_sync_and_restore_across_container_reset(self) -> None:
         from app import db_sync
 

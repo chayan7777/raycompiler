@@ -35,6 +35,7 @@ import {
   TerminalSquare,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   API_BASE,
@@ -186,10 +187,17 @@ export function EditorWorkspace({
   const [inputValues, setInputValues] = useState<string[]>([]);
   const [rawInputMode, setRawInputMode] = useState(false);
   const [rawInputText, setRawInputText] = useState("");
-  const [executionPhase, setExecutionPhase] = useState<"compiling" | "running" | null>(null);
+  const [executionPhase, setExecutionPhase] = useState<"compiling" | "running" | "installing" | null>(null);
+  const [autoInstallLibs, setAutoInstallLibs] = useState(true);
+  const [heavyComputeMode, setHeavyComputeMode] = useState(false);
   const [liveStdout, setLiveStdout] = useState("");
   const [liveStderr, setLiveStderr] = useState("");
   const [terminalInput, setTerminalInput] = useState("");
+  const autoRetryStateRef = useRef<{ count: number; seen: Set<string>; loaded: string[] }>({
+    count: 0,
+    seen: new Set(),
+    loaded: [],
+  });
   const dockContainerRef = useRef<HTMLDivElement | null>(null);
   const execStreamRef = useRef<ExecutionStreamHandle | null>(null);
   const liveTerminalEndRef = useRef<HTMLDivElement | null>(null);
@@ -632,8 +640,57 @@ export function EditorWorkspace({
   }, []);
 
   const finalizeExecutionResult = useCallback(
-    (execResult: ExecutionResult, targetCode: string) => {
+    async (execResult: ExecutionResult, targetCode: string, stdinUsed: string, timeoutUsed?: number) => {
       execStreamRef.current = null;
+      const missingPkg = execResult.missing_package;
+      if (
+        autoInstallLibs &&
+        missingPkg &&
+        !autoRetryStateRef.current.seen.has(missingPkg) &&
+        autoRetryStateRef.current.count < 2
+      ) {
+        autoRetryStateRef.current.seen.add(missingPkg);
+        autoRetryStateRef.current.count += 1;
+        setExecutionPhase("installing");
+        setIsInstallingLib(true);
+        try {
+          const nextPackages = await installPackage(languageId, missingPkg);
+          setPackagesState(nextPackages);
+          autoRetryStateRef.current.loaded.push(missingPkg);
+          const rerun = await executeCode({
+            language: languageId,
+            code: targetCode,
+            stdin: stdinUsed,
+            theme,
+            timeout_seconds: timeoutUsed,
+            auto_install: true,
+          });
+          const mergedLoaded = Array.from(
+            new Set([
+              ...autoRetryStateRef.current.loaded,
+              ...(rerun.auto_installed_packages ?? []),
+            ])
+          );
+          rerun.auto_installed_packages = mergedLoaded;
+          await finalizeExecutionResult(rerun, targetCode, stdinUsed, timeoutUsed);
+          return;
+        } catch {
+          // Fall through to normal error display with manual install prompt
+        } finally {
+          setIsInstallingLib(false);
+        }
+      }
+
+      if (
+        autoRetryStateRef.current.loaded.length > 0 &&
+        (!execResult.auto_installed_packages || execResult.auto_installed_packages.length === 0)
+      ) {
+        execResult = {
+          ...execResult,
+          auto_installed_packages: [...autoRetryStateRef.current.loaded],
+        };
+      }
+
       setIsRunning(false);
       setExecutionPhase(null);
       setResult(execResult);
@@ -661,13 +718,15 @@ export function EditorWorkspace({
         setBugReport(null);
       }
     },
-    [languageId]
+    [languageId, autoInstallLibs, theme]
   );
 
   const runWithStdin = useCallback(
-    async (stdinPayload: string, codeOverride?: string) => {
+    async (stdinPayload: string, codeOverride?: string, timeoutOverride?: number) => {
       if (isRunning) return;
       const targetCode = codeOverride ?? code;
+      const requestedTimeout = timeoutOverride ?? (heavyComputeMode ? 180 : undefined);
+      autoRetryStateRef.current = { count: 0, seen: new Set(), loaded: [] };
       execStreamRef.current?.close();
       if (window.innerWidth <= 900) {
         setMobilePane("output");
@@ -690,6 +749,8 @@ export function EditorWorkspace({
             code: targetCode,
             stdin: stdinPayload,
             theme,
+            timeout_seconds: requestedTimeout,
+            auto_install: autoInstallLibs,
           },
           {
             onStatus(phase) {
@@ -703,7 +764,7 @@ export function EditorWorkspace({
               }
             },
             onDone(execResult) {
-              finalizeExecutionResult(execResult, targetCode);
+              void finalizeExecutionResult(execResult, targetCode, stdinPayload, requestedTimeout);
             },
             onFallbackNeeded() {
               execStreamRef.current = null;
@@ -712,9 +773,11 @@ export function EditorWorkspace({
                 code: targetCode,
                 stdin: stdinPayload,
                 theme,
+                timeout_seconds: requestedTimeout,
+                auto_install: autoInstallLibs,
               })
                 .then((execResult) => {
-                  finalizeExecutionResult(execResult, targetCode);
+                  void finalizeExecutionResult(execResult, targetCode, stdinPayload, requestedTimeout);
                 })
                 .catch((err) => {
                   setErrorBanner(err instanceof Error ? err.message : "Failed to run code.");
@@ -731,7 +794,7 @@ export function EditorWorkspace({
         setExecutionPhase(null);
       }
     },
-    [isRunning, languageId, code, theme, finalizeExecutionResult]
+    [isRunning, code, heavyComputeMode, autoInstallLibs, languageId, theme, finalizeExecutionResult]
   );
 
   const handleSendLiveStdin = (e: React.FormEvent) => {
@@ -1091,6 +1154,44 @@ export function EditorWorkspace({
             )}
           </button>
 
+          <button
+            type="button"
+            className="btn"
+            style={
+              autoInstallLibs
+                ? {
+                    borderColor: "rgba(16, 185, 129, 0.45)",
+                    color: "#34d399",
+                    background: "rgba(16, 185, 129, 0.1)",
+                  }
+                : undefined
+            }
+            onClick={() => setAutoInstallLibs((prev) => !prev)}
+            title="Automatically install missing libraries & retry when running complex code"
+          >
+            <Download size={14} />
+            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={
+              heavyComputeMode
+                ? {
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fbbf24",
+                    background: "rgba(245, 158, 11, 0.12)",
+                  }
+                : undefined
+            }
+            onClick={() => setHeavyComputeMode((prev) => !prev)}
+            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
+          >
+            <Zap size={14} />
+            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
+          </button>
+
           {!isReadOnly && (
             <button
               type="button"
@@ -1337,7 +1438,45 @@ export function EditorWorkspace({
             </span>
 
             <div className="editor-pane-actions">
-              {!isReadOnly && (
+              <button
+            type="button"
+            className="btn"
+            style={
+              autoInstallLibs
+                ? {
+                    borderColor: "rgba(16, 185, 129, 0.45)",
+                    color: "#34d399",
+                    background: "rgba(16, 185, 129, 0.1)",
+                  }
+                : undefined
+            }
+            onClick={() => setAutoInstallLibs((prev) => !prev)}
+            title="Automatically install missing libraries & retry when running complex code"
+          >
+            <Download size={14} />
+            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={
+              heavyComputeMode
+                ? {
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fbbf24",
+                    background: "rgba(245, 158, 11, 0.12)",
+                  }
+                : undefined
+            }
+            onClick={() => setHeavyComputeMode((prev) => !prev)}
+            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
+          >
+            <Zap size={14} />
+            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
+          </button>
+
+          {!isReadOnly && (
                 <>
                   <button
                     type="button"
@@ -1505,7 +1644,45 @@ export function EditorWorkspace({
                       )}
                       {isScanningBugs ? "Scanning..." : "Find Bugs"}
                     </button>
-                    {!isReadOnly && (
+                    <button
+            type="button"
+            className="btn"
+            style={
+              autoInstallLibs
+                ? {
+                    borderColor: "rgba(16, 185, 129, 0.45)",
+                    color: "#34d399",
+                    background: "rgba(16, 185, 129, 0.1)",
+                  }
+                : undefined
+            }
+            onClick={() => setAutoInstallLibs((prev) => !prev)}
+            title="Automatically install missing libraries & retry when running complex code"
+          >
+            <Download size={14} />
+            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={
+              heavyComputeMode
+                ? {
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fbbf24",
+                    background: "rgba(245, 158, 11, 0.12)",
+                  }
+                : undefined
+            }
+            onClick={() => setHeavyComputeMode((prev) => !prev)}
+            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
+          >
+            <Zap size={14} />
+            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
+          </button>
+
+          {!isReadOnly && (
                       <button
                         type="button"
                         className="btn-ai-debug bug-action-ai-btn"
@@ -1523,7 +1700,45 @@ export function EditorWorkspace({
                     )}
                   </div>
 
-                  {!isReadOnly && (
+                  <button
+            type="button"
+            className="btn"
+            style={
+              autoInstallLibs
+                ? {
+                    borderColor: "rgba(16, 185, 129, 0.45)",
+                    color: "#34d399",
+                    background: "rgba(16, 185, 129, 0.1)",
+                  }
+                : undefined
+            }
+            onClick={() => setAutoInstallLibs((prev) => !prev)}
+            title="Automatically install missing libraries & retry when running complex code"
+          >
+            <Download size={14} />
+            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={
+              heavyComputeMode
+                ? {
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fbbf24",
+                    background: "rgba(245, 158, 11, 0.12)",
+                  }
+                : undefined
+            }
+            onClick={() => setHeavyComputeMode((prev) => !prev)}
+            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
+          >
+            <Zap size={14} />
+            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
+          </button>
+
+          {!isReadOnly && (
                     <div className="bug-instruction-row">
                       <input
                         type="text"
@@ -1764,7 +1979,45 @@ export function EditorWorkspace({
                             <div className="bug-item-suggestion">{bug.suggestion}</div>
                           </div>
                         ))}
-                        {!isReadOnly && (
+                        <button
+            type="button"
+            className="btn"
+            style={
+              autoInstallLibs
+                ? {
+                    borderColor: "rgba(16, 185, 129, 0.45)",
+                    color: "#34d399",
+                    background: "rgba(16, 185, 129, 0.1)",
+                  }
+                : undefined
+            }
+            onClick={() => setAutoInstallLibs((prev) => !prev)}
+            title="Automatically install missing libraries & retry when running complex code"
+          >
+            <Download size={14} />
+            <span>Auto-Libs: {autoInstallLibs ? "ON" : "OFF"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={
+              heavyComputeMode
+                ? {
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fbbf24",
+                    background: "rgba(245, 158, 11, 0.12)",
+                  }
+                : undefined
+            }
+            onClick={() => setHeavyComputeMode((prev) => !prev)}
+            title="Enable 180s extended timeout for heavy C++/Java/Go/PyTorch workloads"
+          >
+            <Zap size={14} />
+            <span>{heavyComputeMode ? "Heavy 180s" : "Standard"}</span>
+          </button>
+
+          {!isReadOnly && (
                           <button
                             type="button"
                             className="btn-ai-debug full-width"
@@ -1918,9 +2171,11 @@ export function EditorWorkspace({
                   <div className="live-terminal-bar">
                     <span className="live-pulse-dot" />
                     <span>
-                      {executionPhase === "compiling"
-                        ? `Compiling ${currentSpec?.name ?? "program"}...`
-                        : "Running — Interactive Terminal Active"}
+                      {executionPhase === "installing"
+                        ? "Auto-loading missing library & retrying..."
+                        : executionPhase === "compiling"
+                          ? `Compiling ${currentSpec?.name ?? "program"}...`
+                          : "Running — Interactive Terminal Active"}
                     </span>
                     <button
                       type="button"
@@ -2035,6 +2290,42 @@ export function EditorWorkspace({
                       )}
                     </div>
                   </div>
+
+                  {outputTab !== "plots" &&
+                    result.auto_installed_packages &&
+                    result.auto_installed_packages.length > 0 && (
+                      <div className="lib-status-ok" style={{ marginBottom: 8 }}>
+                        Auto-loaded missing libraries:{" "}
+                        <strong>{result.auto_installed_packages.join(", ")}</strong>
+                      </div>
+                    )}
+
+                  {outputTab !== "plots" && result.status === "timeout" && (
+                    <div className="missing-lib-prompt" style={{ marginBottom: 10 }}>
+                      <div className="missing-lib-head">
+                        <Clock size={17} color="#fbbf24" />
+                        <div>
+                          <strong>Heavy workload hit timeout</strong>
+                          <div className="missing-lib-sub">
+                            Complex C++, Java, Go, or ML runs can take longer on cloud CPUs. Retry with maximum 240s compute budget?
+                          </div>
+                        </div>
+                      </div>
+                      <div className="missing-lib-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            setHeavyComputeMode(true);
+                            void runWithStdin(rawInputText, undefined, 240);
+                          }}
+                        >
+                          <Zap size={14} />
+                          Retry with 240s Heavy Compute
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {outputTab !== "plots" && result.compile_output && (
                     <section className="console-section console-compile">

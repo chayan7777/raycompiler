@@ -125,6 +125,9 @@ export async function executeCode(payload: {
   code: string;
   stdin: string;
   theme?: ThemeMode;
+  timeout_seconds?: number;
+  auto_install?: boolean;
+  args?: string[];
 }): Promise<ExecutionResult> {
   return requestJson<ExecutionResult>("/api/execute", {
     method: "POST",
@@ -145,9 +148,12 @@ export function openExecutionStream(
     code: string;
     stdin: string;
     theme?: ThemeMode;
+    timeout_seconds?: number;
+    auto_install?: boolean;
+    args?: string[];
   },
   handlers: {
-    onStatus?: (phase: "compiling" | "running") => void;
+    onStatus?: (phase: "compiling" | "running" | "installing") => void;
     onChunk?: (stream: "stdout" | "stderr", text: string) => void;
     onDone: (result: ExecutionResult) => void;
     onFallbackNeeded?: () => void;
@@ -170,6 +176,9 @@ export function openExecutionStream(
         code: payload.code,
         stdin: payload.stdin,
         theme: payload.theme ?? "dark",
+        timeout_seconds: payload.timeout_seconds,
+        auto_install: payload.auto_install ?? false,
+        args: payload.args ?? [],
       })
     );
   };
@@ -177,7 +186,10 @@ export function openExecutionStream(
   ws.onmessage = (event) => {
     try {
       const msg = JSON.parse(String(event.data));
-      if (msg.type === "status" && (msg.phase === "compiling" || msg.phase === "running")) {
+      if (
+        msg.type === "status" &&
+        (msg.phase === "compiling" || msg.phase === "running" || msg.phase === "installing")
+      ) {
         handlers.onStatus?.(msg.phase);
       } else if (msg.type === "chunk" && typeof msg.text === "string") {
         handlers.onChunk?.(msg.stream === "stderr" ? "stderr" : "stdout", msg.text);
